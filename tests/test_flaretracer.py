@@ -219,3 +219,26 @@ def test_confidence_label():
     assert ft._confidence_label(90) == "strong"
     assert ft._confidence_label(57) == "moderate"
     assert ft._confidence_label(10) == "low"
+
+
+def test_render_many_subdomain_hits_no_shadowing(capsys, monkeypatch, tmp_path):
+    """Regression: local Text var shadowed info() -> TypeError when hits > cap."""
+    from rich.console import Console
+    monkeypatch.setattr(ft, "_RICH_OUTPUT", True)
+    monkeypatch.setattr(ft, "_QUIET", False)
+    c = Console(width=110, force_terminal=False, no_color=True, highlight=False)
+    monkeypatch.setattr(ft, "console", c)
+    monkeypatch.setattr(ft, "log_console", c)
+    r = _sample_result()
+    r.subdomain_hits = [
+        {"host": f"h{i}.example.com", "ip": "203.0.113.10",
+         "behind_cloudflare": False}
+        for i in range(ft.MAX_SUBDOMAIN_DISPLAY + 5)
+    ]
+    out_file = tmp_path / "report.txt"
+    ft.render(r, "text", str(out_file))  # must not raise TypeError
+    out = capsys.readouterr().out
+    assert "5 more" in out
+    assert "Results saved" in out
+    assert "─" in out  # green separator line after steps
+    assert out_file.exists()

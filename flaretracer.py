@@ -3,7 +3,7 @@
 FlareTracer — Cloudflare origin IP discovery (authorized scope only)
 
 Author: huzaifa818
-Version: 3.2.0
+Version: 3.2.1
 License: MIT
 Repository: https://github.com/huzaifa818/FlareTracer
 
@@ -77,7 +77,7 @@ from urllib3.util.retry import Retry
 # CONFIG
 # ═══════════════════════════════════════════════════════════════════════════
 
-VERSION = "3.2.0"
+VERSION = "3.2.1"
 CF_ASN = "AS13335"
 DEFAULT_THREADS = 10
 HTTP_TIMEOUT = 20
@@ -194,6 +194,12 @@ def debug_exc(exc: BaseException, ctx: str = "") -> None:
     if exc.__traceback__:
         tb = "".join(traceback.format_tb(exc.__traceback__))
         log_console.print(f"[dim]{_fmt(tb)}[/dim]")
+
+
+def green_line() -> None:
+    """Green separator line after each step, like the old FlareTracer."""
+    if not _QUIET and _RICH_OUTPUT:
+        log_console.print("[bold green]" + "─" * 64 + "[/bold green]")
 
 
 def section(title: str) -> None:
@@ -882,6 +888,7 @@ def phase_init(target: str, cidrs: List[str]) -> ScanResult:
         result.enriched.append({
             "ip": ip, "asn": asn_lookup(ip), "cf": "no", "confidence": "100",
         })
+    green_line()
     return result
 
 
@@ -895,6 +902,7 @@ def phase_passive(result: ScanResult, censys: Optional[str],
     for ip, srcs in data.get("ip_sources", {}).items():
         result.ip_sources.setdefault(ip, set()).update(srcs)
     info(f"Passive: {len(data['names'])} names, {len(data['ips'])} IPs")
+    green_line()
 
 
 def phase_bruteforce(result: ScanResult, wordlist: List[str],
@@ -902,6 +910,7 @@ def phase_bruteforce(result: ScanResult, wordlist: List[str],
     section("Phase 3/4 · Resolving discovered names")
     if not wordlist:
         warn("Wordlist empty — skipping bruteforce")
+        green_line()
         return
     if len(wordlist) > MAX_BRUTEFORCE:
         warn(f"Wordlist {len(wordlist)} > {MAX_BRUTEFORCE}, capping")
@@ -931,12 +940,14 @@ def phase_bruteforce(result: ScanResult, wordlist: List[str],
     result.subdomain_hits = hits
     non_cf = sum(1 for h in hits if not h["behind_cloudflare"])
     info(f"{len(hits)} resolved — {non_cf} not behind CF")
+    green_line()
 
 
 def phase_enrich(result: ScanResult, cidrs: List[str]) -> None:
     section("Phase 4/4 · Classifying IPs and scoring confidence")
     if not result.candidate_ips:
         warn("No candidate IPs to enrich")
+        green_line()
         return
     info(f"Enriching {len(result.candidate_ips)} IPs")
     enriched = enrich_ips(list(result.candidate_ips), cidrs)
@@ -952,6 +963,7 @@ def phase_enrich(result: ScanResult, cidrs: List[str]) -> None:
         success(f"{len(origins)} potential origin IPs")
     else:
         warn("No non-CF IPs found")
+    green_line()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1017,23 +1029,24 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
     else:
         console.print()
         cf_text = "yes" if result.is_cf else "no"
-        info = Text()
-        info.append("Target            ", style="bold")
-        info.append(f"{result.target}\n", style="bold cyan")
-        info.append("Cloudflare        ", style="bold")
-        info.append(f"{cf_text}\n",
+        target_info = Text()
+        target_info.append("Target            ", style="bold")
+        target_info.append(f"{result.target}\n", style="bold cyan")
+        target_info.append("Cloudflare        ", style="bold")
+        target_info.append(f"{cf_text}\n",
                     style="bold green" if result.is_cf else "bold red")
-        info.append("Target addresses  ", style="bold")
-        info.append(f"{result.resolved_ip or 'N/A'}\n")
-        info.append("Passive names     ", style="bold")
-        info.append(f"{len(result.ct_names)}\n")
-        info.append("Subdomain hits    ", style="bold")
-        info.append(f"{len(result.subdomain_hits)}\n")
-        info.append("Origin candidates ", style="bold")
-        info.append(str(len(origins)),
+        target_info.append("Target addresses  ", style="bold")
+        target_info.append(f"{result.resolved_ip or 'N/A'}\n")
+        target_info.append("Passive names     ", style="bold")
+        target_info.append(f"{len(result.ct_names)}\n")
+        target_info.append("Subdomain hits    ", style="bold")
+        target_info.append(f"{len(result.subdomain_hits)}\n")
+        target_info.append("Origin candidates ", style="bold")
+        target_info.append(str(len(origins)),
                     style="bold green" if origins else "dim")
-        console.print(Panel(info, title="[bold]Target[/bold]",
+        console.print(Panel(target_info, title="[bold]Target[/bold]",
                             border_style="cyan", expand=False))
+        green_line()
 
         if result.source_status:
             sources = Table(title="Passive sources", title_style="bold cyan",
