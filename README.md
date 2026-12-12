@@ -21,6 +21,27 @@
 
 ---
 
+## 🌟 Why FlareTracer?
+
+Most tools out there are aggressive, break easily, and get your IP banned. **FlareTracer** was built with a "Passive-First" approach to keep you undetected while finding the truth.
+
+- 🚀 **Passive-First Recon:** Queries Certificate Transparency & Passive DNS before sending a single packet to the target.
+- 🧠 **Smart Filtering:** Automatically identifies and filters Cloudflare IPs using live CF CIDR ranges + ASN lookup.
+- 🕵️ **Tor Integration:** Native support for SOCKS5 routing to keep your recon anonymous.
+- 🎯 **High Accuracy:** Confidence scoring system to tell you exactly which IP is the real origin.
+- ⚡ **Blazing Fast:** Multi-threaded DNS resolution with smart rate-limiting (never gets you blocked).
+- 🐳 **Docker Ready:** Spin it up anywhere in seconds.
+
+## ✨ Features
+
+| Feature | Description |
+|---------|-------------|
+| **CT Logs** | Pulls subdomains from crt.sh, CertSpotter, AnubisDB, and more. |
+| **Passive DNS** | Historical IPs from HackerTarget, AlienVault, ViewDNS, RapidDNS. |
+| **API Integrations** | Optional Censys, Shodan, and SecurityTrails support. |
+| **Subdomain Bruteforce** | Fast, configurable, and smart-wildcard detection. |
+| **Rich CLI UI** | Beautiful terminal output with tables, colors, and progress. |
+
 ## ⚠️ Legal Disclaimer
 
 **FlareTracer is for authorized security testing and research only.**
