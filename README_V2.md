@@ -14,7 +14,7 @@ The original v3 program remains available as `flaretracer.py`; v2 runs from
   reserved and documentation addresses.
 - Repeatable multi-target runs (up to 25 domains).
 - Optional scope allowlist via `--scope-file`.
-- JSON, CSV, HTML and text reports, written atomically.
+- JSON, CSV, HTML, PDF and text reports, written atomically.
 - ASN enrichment is optional and limited to the first 25 IPv4 candidates.
 - DNS worker limits are validated and capped.
 - The default mode does not run the built-in wordlist. Use
@@ -91,6 +91,12 @@ CSV report:
 
 ```bash
 python flaretracer_v2.py -t example.com --confirm-scope --output csv --output-file report.csv
+```
+
+PDF report:
+
+```bash
+python flaretracer_v2.py -t example.com --confirm-scope --output pdf --output-file report.pdf
 ```
 
 Assess multiple authorized domains:
