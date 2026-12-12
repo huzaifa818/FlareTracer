@@ -138,7 +138,7 @@ def resolve_hosts(hosts: list[str], workers: int) -> list[dict[str, str]]:
     return output
 
 
-def _provider_result(name: str, fn: Callable[[], Any]) -> tuple[str, list[str], list[str], str]:
+def _provider_result(name: str, fn: Callable[[], Any], domain: str) -> tuple[str, list[str], list[str], str]:
     try:
         result = fn()
         if isinstance(result, tuple) and len(result) == 2:
@@ -147,15 +147,13 @@ def _provider_result(name: str, fn: Callable[[], Any]) -> tuple[str, list[str], 
             names, ips = [], result
         else:
             names, ips = result, []
-        clean_names = legacy.clean_names([str(x) for x in (names or [])], _ACTIVE_DOMAIN[0])
+        clean_names = legacy.clean_names([str(x) for x in (names or [])], domain)
         clean_ips = [str(x) for x in (ips or []) if is_public_ip(str(x))]
         status = "results" if clean_names or clean_ips else "no results"
         return name, clean_names, clean_ips, status
     except Exception as exc:
         return name, [], [], f"error: {type(exc).__name__}"
 
-
-_ACTIVE_DOMAIN: list[str] = []
 
 
 def collect_sources(domain: str, censys: str | None, shodan: str | None,
@@ -187,9 +185,8 @@ def collect_sources(domain: str, censys: str | None, shodan: str | None,
     else:
         statuses["SecurityTrails"] = {"status": "not configured", "names": "0", "ips": "0"}
 
-    _ACTIVE_DOMAIN[:] = [domain]
     for name, fn in tasks:
-        source, found_names, found_ips, status = _provider_result(name, fn)
+        source, found_names, found_ips, status = _provider_result(name, fn, domain)
         names.update(found_names)
         for ip in found_ips:
             evidence[ip].add(source.lower().replace(" ", "").replace(".", ""))
