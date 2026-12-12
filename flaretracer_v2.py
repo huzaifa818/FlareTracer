@@ -256,12 +256,12 @@ def scan_domain(domain: str, cidrs: list[str], args: argparse.Namespace) -> dict
     scoped_names = sorted(name for name in names if legacy.is_subdomain_of(name, domain))
     dns_records = resolve_hosts(scoped_names, args.workers)
     for row in target_records:
-        source_evidence[row["ip"]].add("targetdns")
+        source_evidence.setdefault(row["ip"], set()).add("targetdns")
     dns_by_ip: dict[str, set[str]] = defaultdict(set)
     for row in dns_records:
         discovered_by = sorted(name_evidence.get(row["host"], set()))
         row["discovery_sources"] = discovered_by
-        source_evidence[row["ip"]].add("dns")
+        source_evidence.setdefault(row["ip"], set()).add("dns")
         source_evidence[row["ip"]].update(discovered_by)
         dns_by_ip[row["ip"]].add(row["host"])
 
