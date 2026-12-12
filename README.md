@@ -277,6 +277,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 - Terminal UI: [Rich](https://github.com/Textualize/rich)
 
 ---
+> **Note:** FlareTracer is a modern, faster, and safer alternative to old tools like *CloudFail*, *CloudBunny*, and *Crimeflare*. It does not use aggressive scanning methods that get your IP banned; instead, it uses purely passive sources and authorized DNS brute-forcing.
 
 ## ⚠️ Use Responsibly
 
