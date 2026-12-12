@@ -1,0 +1,28 @@
+FROM python:3.11-slim
+
+LABEL maintainer="huzaifa818" \
+      org.opencontainers.image.title="FlareTracer v2" \
+      org.opencontainers.image.description="Passive-first authorized origin exposure assessment" \
+      org.opencontainers.image.version="2.0.0" \
+      org.opencontainers.image.licenses="MIT"
+
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY flaretracer.py flaretracer_v2.py ./
+
+RUN useradd -m -s /bin/bash tracer \
+    && mkdir -p /tmp/flaretracer-cache \
+    && chown -R tracer:tracer /app /tmp/flaretracer-cache
+
+USER tracer
+ENV CLOUDFAIL_CACHE=/tmp/flaretracer-cache
+
+ENTRYPOINT ["python", "flaretracer_v2.py"]
+CMD ["--help"]
