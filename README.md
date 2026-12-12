@@ -1,0 +1,245 @@
+# FlareTracer
+
+> **Cloudflare Origin IP Discovery Tool** — authorized security testing only.
+
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/version-3.0.0-green.svg)](https://github.com/huzaifa818/FlareTracer/releases)
+
+```
+  ______ _                 ______                    _
+ |  ____| |               |  ____|                  | |
+ | |__  | | __ _ _ __ ___ | |__ _ __ __ _  ___ ___  | |_ ___ _ __
+ |  __| | |/ _` | '__/ _ \|  __| '__/ _` |/ __/ _ \ | __/ _ \ '__|
+ | |    | | (_| | | |  __/| |  | | | (_| | (_|  __/ | ||  __/ |
+ |_|    |_|\__,_|_|  \___||_|  |_|  \__,_|\___\___|  \__\___|_|
+
+          v3.0.0  |  by huzaifa818  |  MIT License
+```
+
+---
+
+## ⚠️ Legal Disclaimer
+
+**FlareTracer is for authorized security testing and research only.**
+
+Use this tool **only** on:
+
+- Systems you own
+- Systems you have **written permission** to test
+- Bug bounty programs where **origin IP discovery is in scope**
+- Your own lab / CTF environments
+
+**Do NOT use it to:**
+
+- Attack, scan, or deanonymize any system you don't own
+- Bypass Cloudflare protections of third-party services
+- Violate any applicable law (CFAA, PECA, GDPR, etc.)
+
+The author (**huzaifa818**) is **not responsible** for any misuse. You are solely responsible for your actions.
+
+---
+
+## 🎯 What It Does
+
+FlareTracer helps identify the **real origin IP** behind a Cloudflare-protected domain using only **passive reconnaissance** and **authorized brute-force**:
+
+- ✅ Certificate Transparency logs (crt.sh, CertSpotter, AnubisDB)
+- ✅ Passive DNS (HackerTarget, AlienVault OTX, ViewDNS, RapidDNS)
+- ✅ Optional integrations (Censys, Shodan, SecurityTrails)
+- ✅ DNS subdomain bruteforce
+- ✅ Cloudflare IP range detection
+- ✅ ASN enrichment
+- ✅ Tor routing support
+- ✅ JSON / text output
+
+**It does NOT exploit or attack.** It only queries public sources and resolves DNS.
+
+---
+
+## 📦 Installation
+
+### Option 1 — pip
+
+```bash
+git clone https://github.com/huzaifa818/FlareTracer.git
+cd FlareTracer
+pip install -r requirements.txt
+```
+
+### Option 2 — Docker
+
+```bash
+git clone https://github.com/huzaifa818/FlareTracer.git
+cd FlareTracer
+docker build -t flaretracer .
+docker run --rm flaretracer -t example.com --confirm-scope
+```
+
+### Requirements
+
+- Python **3.10+**
+- Internet connection
+- Optional: `PySocks` for `--tor`
+
+---
+
+## 🚀 Quick Start
+
+```bash
+# Basic passive scan (fastest)
+python flaretracer.py -t example.com --confirm-scope --passive-only
+
+# Full scan (passive + subdomain bruteforce)
+python flaretracer.py -t example.com --confirm-scope
+
+# JSON output
+python flaretracer.py -t example.com --confirm-scope \
+    --output json --output-file result.json
+
+# With Tor routing
+pip install PySocks
+python flaretracer.py -t example.com --confirm-scope --tor
+
+# Custom wordlist
+python flaretracer.py -t example.com --confirm-scope --wordlist my_subs.txt
+
+# With Shodan + Censys API
+export SHODAN_KEY=your_key
+export CENSYS_TOKEN=your_token
+python flaretracer.py -t example.com --confirm-scope
+```
+
+**Exit codes:**
+
+| Code | Meaning |
+|------|---------|
+| `0`  | Scan complete, origin IP(s) found |
+| `1`  | Scan complete, no origin IP found |
+| `2`  | Error (DNS fail, ranges fail, Tor fail) |
+
+---
+
+## 📖 CLI Reference
+
+```
+usage: flaretracer [-h] -t TARGET --confirm-scope [--passive-only]
+                   [--wordlist FILE] [--threads N] [--output {text,json}]
+                   [--output-file PATH] [--censys-token TOKEN]
+                   [--shodan-key KEY] [--securitytrails-key KEY] [--tor]
+                   [--no-verify-ssl] [--update-ranges] [--debug] [--quiet]
+```
+
+| Flag | Description |
+|------|-------------|
+| `-t, --target` | Target domain (required) |
+| `--confirm-scope` | Confirm authorization (required) |
+| `--passive-only` | Passive sources only (skip bruteforce) |
+| `--wordlist FILE` | Custom subdomain wordlist |
+| `--threads N` | DNS threads (default 10) |
+| `--output {text,json}` | Output format (default text) |
+| `--output-file PATH` | Save results to file |
+| `--censys-token TOKEN` | Censys PAT (env: `CENSYS_TOKEN`) |
+| `--shodan-key KEY` | Shodan API key (env: `SHODAN_KEY`) |
+| `--securitytrails-key KEY` | SecurityTrails key (env: `SECURITYTRAILS_KEY`) |
+| `--tor` | Route through Tor SOCKS5 (127.0.0.1:9050) |
+| `--no-verify-ssl` | Disable SSL verification |
+| `--update-ranges` | Force re-download Cloudflare IP ranges |
+| `--debug` | Verbose debug output |
+| `--quiet` | Only print results |
+
+---
+
+## 🔍 How It Works
+
+```
+  1. Resolve target → IP → check if Cloudflare
+         ↓
+  2. Passive recon (CT logs + passive DNS)
+         ↓
+  3. Subdomain bruteforce (DNS resolution only)
+         ↓
+  4. Enrichment (CF range + ASN + confidence)
+         ↓
+  5. Report (potential origins)
+```
+
+FlareTracer is **passive-first**. It only sends DNS queries and HTTP requests to public APIs — never to the target.
+
+---
+
+## 🐳 Docker
+
+```bash
+docker build -t flaretracer .
+docker run --rm flaretracer -t example.com --confirm-scope
+
+# With API keys
+docker run --rm \
+    -e SHODAN_KEY=your_key \
+    -e CENSYS_TOKEN=your_token \
+    flaretracer -t example.com --confirm-scope
+
+# Save output to host
+docker run --rm -v "$PWD/output:/output" \
+    flaretracer -t example.com --confirm-scope \
+    --output json --output-file /output/result.json
+```
+
+---
+
+## 🧪 Development
+
+```bash
+pip install -r requirements.txt pytest
+pytest tests/ -v
+python flaretracer.py --help
+```
+
+---
+
+## 🤝 Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
+
+**Quick rules:**
+- Add tests for new code
+- Follow PEP 8
+- Never add attack/exploitation features
+- One feature per PR
+
+---
+
+## 📄 License
+
+**MIT License** — see [LICENSE](LICENSE).
+
+---
+
+## 👤 Author
+
+**huzaifa818**
+
+- GitHub: [@huzaifa818](https://github.com/huzaifa818)
+
+---
+
+## ⭐ Credits
+
+- Cloudflare IP ranges: [cloudflare.com/ips](https://www.cloudflare.com/ips/)
+- Passive sources: crt.sh, CertSpotter, AnubisDB, HackerTarget, AlienVault OTX, ViewDNS, RapidDNS
+- Terminal UI: [Rich](https://github.com/Textualize/rich)
+
+---
+
+## ⚠️ Use Responsibly
+
+This is a **dual-use security tool** for:
+
+- **Owners** auditing their own origin exposure
+- **Bug bounty hunters** working within scope
+- **Researchers** studying CDN origin leakage
+
+If you use it illegally, that's on **you**.
+
+**Stay legal. Stay ethical. 🛡️**

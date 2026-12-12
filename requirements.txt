@@ -1,0 +1,8 @@
+# FlareTracer — Core dependencies
+requests>=2.31.0
+urllib3>=2.0.0
+dnspython>=2.4.0
+rich>=13.7.0
+
+# Optional — required only for --tor mode
+PySocks>=1.7.1
