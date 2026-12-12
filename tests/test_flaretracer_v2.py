@@ -224,3 +224,15 @@ def test_scan_domain_links_discovered_names_to_current_dns(monkeypatch):
     assert candidate["current_dns_names"] == ["www.example.com"]
     assert candidate["confidence_label"] == "high"
     assert report["behind_cloudflare"] is True
+
+
+def test_pdf_report_generates_pdf_bytes():
+    pdf = v2.render_pdf([_sample_report()], [])
+    assert pdf.startswith(b"%PDF-")
+
+
+def test_atomic_output_writes_binary_pdf(tmp_path):
+    destination = tmp_path / "nested" / "report.pdf"
+    payload = b"%PDF-1.4\nfake-pdf-payload"
+    v2.write_output(str(destination), payload)
+    assert destination.read_bytes() == payload
