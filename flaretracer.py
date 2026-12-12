@@ -203,7 +203,7 @@ def section(title: str) -> None:
 
 
 def print_banner() -> None:
-    console.print(Text(BANNER, style="bold orange3"))
+    console.print(Text(BANNER, style="bold bright_red"))
     console.print(
         f"[bold cyan]FlareTracer v{VERSION}[/bold cyan]  "
         "[dim]|[/dim]  [green]passive-first origin discovery[/green]  "
