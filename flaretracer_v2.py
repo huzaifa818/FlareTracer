@@ -384,6 +384,126 @@ footer{{margin:26px 0;color:#91a4bd;font-size:13px}}
 </main></body></html>"""
 
 
+
+def render_pdf(reports: list[dict[str, Any]], failures: list[dict[str, str]]) -> bytes:
+    """Build a self-contained PDF report. Requires ReportLab."""
+    try:
+        from xml.sax.saxutils import escape as xml_escape
+        from reportlab.lib import colors
+        from reportlab.lib.enums import TA_LEFT
+        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import mm
+        from reportlab.platypus import (
+            PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
+        )
+    except ImportError as exc:
+        raise RuntimeError("PDF export requires ReportLab. Install it with: pip install reportlab") from exc
+
+    buffer = io.BytesIO()
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(
+        name="FTSmall", parent=styles["BodyText"], fontName="Helvetica",
+        fontSize=7.5, leading=9, alignment=TA_LEFT,
+    ))
+    styles.add(ParagraphStyle(
+        name="FTHeader", parent=styles["BodyText"], fontName="Helvetica-Bold",
+        fontSize=7.5, leading=9, textColor=colors.white,
+    ))
+    story: list[Any] = [
+        Paragraph("FlareTracer v2.0 - Assessment Report", styles["Title"]),
+        Paragraph("Authorized security assessment only", styles["Italic"]),
+        Spacer(1, 6 * mm),
+    ]
+
+    def table_for(headers: list[str], rows: list[list[Any]], widths: list[float]) -> Table:
+        data = [[Paragraph(xml_escape(str(value)), styles["FTHeader"]) for value in headers]]
+        for row in rows:
+            data.append([
+                value if isinstance(value, Paragraph)
+                else Paragraph(xml_escape(str(value)), styles["FTSmall"])
+                for value in row
+            ])
+        table = Table(data, colWidths=widths, repeatRows=1, hAlign="LEFT")
+        table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#203a5b")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#b9c5d3")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ]))
+        return table
+
+    for index, report in enumerate(reports):
+        story.append(Paragraph(f"Target: {xml_escape(report['target'])}", styles["Heading1"]))
+        story.append(Paragraph(
+            f"Generated: {xml_escape(report['generated_at'])} | "
+            f"Behind Cloudflare: {report['behind_cloudflare']} | "
+            f"Target IPs: {xml_escape(', '.join(report['target_addresses']))}",
+            styles["BodyText"],
+        ))
+        story.append(Spacer(1, 4 * mm))
+        candidate_rows = [[
+            item["ip"], item["classification"],
+            f"{item['confidence_score']}% ({item['confidence_label']})",
+            item["asn"], ", ".join(item["sources"]),
+            ", ".join(item["current_dns_names"]),
+        ] for item in report["candidates"]]
+        if not candidate_rows:
+            candidate_rows = [["-", "No candidates", "-", "-", "-", "-"]]
+        story.append(Paragraph("IP evidence and confidence", styles["Heading2"]))
+        story.append(table_for(
+            ["IP", "Classification", "Confidence", "ASN", "Sources", "Current DNS names"],
+            candidate_rows,
+            [85, 125, 85, 90, 145, 160],
+        ))
+        story.append(Spacer(1, 5 * mm))
+        source_rows = [[
+            name, details["status"], details["names"], details["ips"]
+        ] for name, details in sorted(report["source_status"].items())]
+        story.append(Paragraph("Source status", styles["Heading2"]))
+        story.append(table_for(
+            ["Source", "Status", "Names", "IPs"],
+            source_rows or [["-", "No source data", "0", "0"]],
+            [165, 300, 70, 70],
+        ))
+        story.append(Spacer(1, 4 * mm))
+        story.append(Paragraph(
+            "Limitations: Candidate IPs are not proof of origin. Historical DNS may be "
+            "stale and shared hosting may expose unrelated virtual hosts. Confidence is "
+            "a heuristic, not a probability or guarantee. Only assess authorized domains.",
+            styles["BodyText"],
+        ))
+        if index < len(reports) - 1:
+            story.append(PageBreak())
+
+    if failures:
+        story.append(Spacer(1, 5 * mm))
+        story.append(Paragraph("Target errors", styles["Heading2"]))
+        error_rows = [[item["target"], item["error"]] for item in failures]
+        story.append(table_for(["Target", "Error"], error_rows, [170, 600]))
+
+    def add_page_number(canvas: Any, document: Any) -> None:
+        canvas.saveState()
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(colors.HexColor("#52657a"))
+        canvas.drawRightString(landscape(A4)[0] - 15 * mm, 9 * mm,
+                               f"FlareTracer v{VERSION} | Page {document.page}")
+        canvas.restoreState()
+
+    document = SimpleDocTemplate(
+        buffer, pagesize=landscape(A4), rightMargin=15 * mm,
+        leftMargin=15 * mm, topMargin=15 * mm, bottomMargin=16 * mm,
+        title="FlareTracer v2 assessment report",
+        author="FlareTracer",
+    )
+    document.build(story, onFirstPage=add_page_number, onLaterPages=add_page_number)
+    return buffer.getvalue()
+
+
 def render_text(reports: list[dict[str, Any]], failures: list[dict[str, str]]) -> str:
     lines = [f"FlareTracer v{VERSION} | authorized assessment only"]
     for report in reports:
@@ -424,16 +544,23 @@ def render_csv(reports: list[dict[str, Any]]) -> str:
     return stream.getvalue()
 
 
-def write_output(path: str, content: str) -> None:
+def write_output(path: str, content: str | bytes) -> None:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination = destination.resolve()
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="",
-                                     dir=str(destination.parent), delete=False) as handle:
-        temporary = Path(handle.name)
-        handle.write(content)
-        handle.flush()
-        os.fsync(handle.fileno())
+    if isinstance(content, bytes):
+        with tempfile.NamedTemporaryFile("wb", dir=str(destination.parent), delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+    else:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="",
+                                         dir=str(destination.parent), delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
     temporary.replace(destination)
 
 
@@ -453,7 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--wordlist", help="Custom subdomain wordlist (requires --resolve-subdomains).")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
                         help=f"Concurrent DNS lookups (1-{MAX_WORKERS}, default {DEFAULT_WORKERS}).")
-    parser.add_argument("--output", choices=("text", "json", "html", "csv"), default="text")
+    parser.add_argument("--output", choices=("text", "json", "html", "csv", "pdf"), default="text")
     parser.add_argument("--output-file", help="Output path. For HTML use .html; for JSON use .json.")
     parser.add_argument("--no-asn", dest="asn", action="store_false",
                         help="Skip optional IPv4 ASN enrichment.")
@@ -479,6 +606,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--wordlist requires --resolve-subdomains.")
     if args.output == "html" and len(args.target) != 1:
         parser.error("HTML output currently supports one target per report.")
+    if args.output == "pdf" and not args.output_file:
+        parser.error("PDF output requires --output-file.")
     try:
         allowed = load_scope_file(args.scope_file)
         targets = [normalize_domain(item) for item in args.target]
@@ -523,6 +652,8 @@ def main(argv: list[str] | None = None) -> int:
             )
     elif args.output == "csv":
         rendered = render_csv(reports)
+    elif args.output == "pdf":
+        rendered = render_pdf(reports, failures)
     else:
         rendered = render_text(reports, failures)
 
