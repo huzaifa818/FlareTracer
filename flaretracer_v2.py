@@ -153,10 +153,13 @@ def _provider_result(name: str, fn: Callable[[], Any], domain: str) -> tuple[str
 
 
 def collect_sources(domain: str, censys: str | None, shodan: str | None,
-                    securitytrails: str | None) -> tuple[set[str], dict[str, set[str]], dict[str, dict[str, str]]]:
+                    securitytrails: str | None) -> tuple[
+                        set[str], dict[str, set[str]], dict[str, set[str]], dict[str, dict[str, str]]
+                    ]:
     """Collect public-source evidence and retain the source attached to each IP."""
     names: set[str] = set()
     evidence: dict[str, set[str]] = defaultdict(set)
+    name_evidence: dict[str, set[str]] = defaultdict(set)
     statuses: dict[str, dict[str, str]] = {}
 
     tasks: list[tuple[str, Callable[[], Any]]] = [
@@ -183,15 +186,18 @@ def collect_sources(domain: str, censys: str | None, shodan: str | None,
 
     for name, fn in tasks:
         source, found_names, found_ips, status = _provider_result(name, fn, domain)
+        source_id = source.lower().replace(" ", "").replace(".", "")
         names.update(found_names)
+        for hostname in found_names:
+            name_evidence[hostname].add(source_id)
         for ip in found_ips:
-            evidence[ip].add(source.lower().replace(" ", "").replace(".", ""))
+            evidence[ip].add(source_id)
         statuses[source] = {
             "status": status,
             "names": str(len(found_names)),
             "ips": str(len(found_ips)),
         }
-    return names, evidence, statuses
+    return names, evidence, name_evidence, statuses
 
 
 def confidence_for(sources: set[str], has_current_dns: bool, is_cloudflare: bool,
@@ -233,7 +239,7 @@ def scan_domain(domain: str, cidrs: list[str], args: argparse.Namespace) -> dict
         raise RuntimeError(f"Could not resolve {domain} to a public A/AAAA address.")
     target_behind_cf = all(legacy.is_cf_ip(ip, cidrs) for ip in target_ips)
 
-    names, source_evidence, source_status = collect_sources(
+    names, source_evidence, name_evidence, source_status = collect_sources(
         domain, args.censys_token, args.shodan_key, args.securitytrails_key
     )
     names.add(domain)
@@ -253,7 +259,10 @@ def scan_domain(domain: str, cidrs: list[str], args: argparse.Namespace) -> dict
         source_evidence[row["ip"]].add("targetdns")
     dns_by_ip: dict[str, set[str]] = defaultdict(set)
     for row in dns_records:
+        discovered_by = sorted(name_evidence.get(row["host"], set()))
+        row["discovery_sources"] = discovered_by
         source_evidence[row["ip"]].add("dns")
+        source_evidence[row["ip"]].update(discovered_by)
         dns_by_ip[row["ip"]].add(row["host"])
 
     all_ips = set(source_evidence)
@@ -309,6 +318,10 @@ def scan_domain(domain: str, cidrs: list[str], args: argparse.Namespace) -> dict
         "methodology": "passive public sources plus DNS resolution; no port scanning or exploitation",
         "source_status": source_status,
         "certificate_and_passive_names": scoped_names,
+        "discovered_name_evidence": [
+            {"name": name, "sources": sorted(name_evidence.get(name, set()))}
+            for name in scoped_names
+        ],
         "resolved_subdomains": dns_records,
         "candidates": candidates,
         "potential_origins": potential_origins,
