@@ -124,7 +124,20 @@ web web1 web2 host server host1
 mobile m api1 api2
 """.split()
 
-BANNER = ">>>>>>  F L A R E   T R A C E R  <<<<<<"
+BANNER = r"""
+███████╗██╗      █████╗ ██████╗ ███████╗
+██╔════╝██║     ██╔══██╗██╔══██╗██╔════╝
+█████╗  ██║     ███████║██████╔╝█████╗
+██╔══╝  ██║     ██╔══██║██╔══██╗██╔══╝
+██║     ███████╗██║  ██║██║  ██║███████╗
+╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝
+████████╗██████╗  █████╗  ██████╗███████╗██████╗
+╚══██╔══╝██╔══██╗██╔══██╗██╔════╝██╔════╝██╔══██╗
+   ██║   ██████╔╝███████║██║     █████╗  ██████╔╝
+   ██║   ██╔══██╗██╔══██║██║     ██╔══╝  ██╔══██╗
+   ██║   ██║  ██║██║  ██║╚██████╗███████╗██║  ██║
+   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝╚══════╝╚═╝  ╚═╝
+""".strip()
 
 DISCLAIMER = (
     "[bold red]LEGAL:[/bold red] For authorized security testing only. "
@@ -201,7 +214,7 @@ def section(title: str) -> None:
 
 
 def print_banner() -> None:
-    console.print(Align.center(Text(BANNER, style="bold bright_red")))
+    console.print(Text(BANNER, style="bold bright_red"))
     console.print(
         f"[bold cyan]FlareTracer v{VERSION}[/bold cyan]  "
         "[dim]|[/dim]  [green]passive-first origin discovery[/green]  "
@@ -1031,16 +1044,16 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
         target_info.append(str(len(origins)),
                     style="bold green" if origins else "dim")
         console.print(Panel(target_info, title="[bold]Target[/bold]",
-                            border_style="cyan", expand=True))
+                            border_style="cyan", expand=False))
     
         if result.source_status:
             sources = Table(title="Passive sources", title_style="bold cyan", title_justify="center",
                             header_style="bold magenta", border_style="dim",
-                            expand=True, padding=(0, 1), show_lines=True)
-            sources.add_column("Source", ratio=3, overflow="fold")
-            sources.add_column("Status", ratio=4, overflow="fold")
-            sources.add_column("Names", justify="right", ratio=1)
-            sources.add_column("IPs", justify="right", ratio=1)
+                            expand=False, padding=(0, 1), show_lines=True)
+            sources.add_column("Source", overflow="fold")
+            sources.add_column("Status", overflow="fold")
+            sources.add_column("Names", justify="right")
+            sources.add_column("IPs", justify="right")
             for name, st in sorted(result.source_status.items()):
                 status = str(st.get("status", ""))
                 style = ("green" if status == "results"
@@ -1052,12 +1065,12 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
 
         table = Table(title="IP evidence", title_style="bold cyan", title_justify="center",
                       header_style="bold magenta", border_style="cyan",
-                      expand=True, padding=(0, 1), show_lines=True)
-        table.add_column("IP", style="bold", ratio=4, min_width=16, overflow="fold")
-        table.add_column("Type", ratio=2, overflow="fold")
-        table.add_column("Confidence", justify="left", ratio=3, overflow="fold")
-        table.add_column("ASN", ratio=3, overflow="fold")
-        table.add_column("Sources", ratio=2, overflow="fold")
+                      expand=False, padding=(0, 1), show_lines=True)
+        table.add_column("IP", style="bold", min_width=16, overflow="fold")
+        table.add_column("Type", overflow="fold")
+        table.add_column("Confidence", justify="left", overflow="fold")
+        table.add_column("ASN", max_width=28, overflow="fold")
+        table.add_column("Sources", max_width=22, overflow="fold")
         ordered = sorted(result.enriched,
                          key=lambda r: (r["cf"] == "yes",
                                         -int(r["confidence"])))
@@ -1087,10 +1100,10 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
             t = Table(title=f"Resolved subdomains ({len(shown)}/"
                             f"{len(result.subdomain_hits)})",
                       title_style="bold cyan", title_justify="center", header_style="bold magenta",
-                      border_style="dim", expand=True, padding=(0, 1), show_lines=True)
-            t.add_column("Host", style="cyan", ratio=5, overflow="fold")
-            t.add_column("IP", ratio=4, overflow="fold")
-            t.add_column("Type", justify="center", ratio=2, overflow="fold")
+                      border_style="dim", expand=False, padding=(0, 1), show_lines=True)
+            t.add_column("Host", style="cyan", max_width=42, overflow="fold")
+            t.add_column("IP", overflow="fold")
+            t.add_column("Type", justify="center", overflow="fold")
             for h in shown:
                 tag = ("[red]Cloudflare[/red]" if h["behind_cloudflare"]
                        else "[bold green]★ origin?[/bold green]")
@@ -1120,7 +1133,7 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
                            "have no history yet.", style="yellow")
             border = "yellow"
         console.print(Panel(summary, title="[bold]Summary[/bold]",
-                            border_style=border, expand=True))
+                            border_style=border, expand=False))
         console.print()
 
     if out_file:
