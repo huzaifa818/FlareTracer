@@ -204,10 +204,10 @@ def collect_sources(domain: str, censys: str | None, shodan: str | None,
 def confidence_for(sources: set[str], has_current_dns: bool, is_cloudflare: bool,
                    direct_target: bool = False) -> tuple[int, str]:
     """Transparent heuristic; this is not proof that an IP is an origin."""
-    if direct_target:
-        return 100, "direct DNS"
     if is_cloudflare:
         return 0, "Cloudflare edge"
+    if direct_target:
+        return 100, "direct DNS"
     provider_count = len(sources - {"dns", "targetdns"})
     score = 25 + min(45, provider_count * 12)
     if has_current_dns:
@@ -270,7 +270,7 @@ def scan_domain(domain: str, cidrs: list[str], args: argparse.Namespace) -> dict
         cf_ip = legacy.is_cf_ip(ip, cidrs)
         providers = sorted(source_evidence[ip] - {"dns", "targetdns"})
         has_dns = bool(dns_by_ip.get(ip))
-        direct = ip in target_ips and not target_behind_cf
+        direct = ip in target_ips and not cf_ip
         score, label = confidence_for(source_evidence[ip], has_dns, cf_ip, direct)
         if cf_ip:
             classification = "cloudflare_edge"
@@ -283,7 +283,7 @@ def scan_domain(domain: str, cidrs: list[str], args: argparse.Namespace) -> dict
         except ValueError:
             version = 0
         asn = "not requested"
-        if args.asn and version == 4:
+        if args.asn and version == 4 and sum(1 for row in candidates if row["asn"] != "not requested") < 25:
             try:
                 asn = legacy.asn_lookup(ip)
             except Exception:
@@ -301,6 +301,11 @@ def scan_domain(domain: str, cidrs: list[str], args: argparse.Namespace) -> dict
             "is_current_target_address": ip in target_ips,
         })
 
+    potential_origins = [row for row in candidates
+                         if row["classification"] in {
+                             "potential_origin_candidate", "current_target_address"
+                         }]
+
     return {
         "tool": "FlareTracer",
         "version": VERSION,
@@ -314,8 +319,7 @@ def scan_domain(domain: str, cidrs: list[str], args: argparse.Namespace) -> dict
         "certificate_and_passive_names": scoped_names,
         "resolved_subdomains": dns_records,
         "candidates": candidates,
-        "potential_origins": [row for row in candidates
-                              if row["classification"] == "potential_origin_candidate"],
+        "potential_origins": potential_origins,
         "limitations": [
             "An IP outside Cloudflare ranges is only a candidate, not proof of origin.",
             "Historical passive DNS can be stale or shared by unrelated virtual hosts.",
