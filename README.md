@@ -92,6 +92,8 @@ source venv/bin/activate    #Activate virtual environment in kali linux or termu
 or
 venv\Scripts\activate.bat   #Activate virtual environment in windows
 pip install -r requirements.txt
+#usage
+python flaretracer.py -t example.com --confirm-scope
 ```
 
 ### Option 2 — Docker
