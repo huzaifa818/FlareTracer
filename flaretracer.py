@@ -3,7 +3,7 @@
 FlareTracer — Cloudflare origin IP discovery (authorized scope only)
 
 Author: huzaifa818
-Version: 3.0.0
+Version: 3.1.0
 License: MIT
 Repository: https://github.com/huzaifa818/FlareTracer
 
@@ -35,6 +35,32 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+def _run_update() -> int:
+    """Update FlareTracer: git pull in a clone, else print download link."""
+    import subprocess
+    here = Path(__file__).resolve().parent
+    repo = "https://github.com/huzaifa818/FlareTracer"
+    if (here / ".git").exists():
+        try:
+            remote = subprocess.check_output(["git","-C",str(here),"remote","get-url","origin"],text=True).strip()
+            status = subprocess.check_output(["git","-C",str(here),"status","--porcelain","--untracked-files=no"],text=True).strip()
+        except Exception as e:
+            print(f"Update check failed: {e}\nDownload: {repo}"); return 1
+        if "huzaifa818/FlareTracer" not in remote:
+            print(f"Git remote is not FlareTracer ({remote}). Not pulling.\nDownload: {repo}"); return 1
+        if status:
+            print("Local changes found. Commit or stash them first, update cancelled."); return 1
+        print("Updating FlareTracer...")
+        r = subprocess.run(["git","-C",str(here),"pull","--ff-only"])
+        if r.returncode == 0:
+            print("FlareTracer is up to date. Run: pip install -r requirements.txt")
+        return r.returncode
+    print(f"Not a git clone. Download the latest version:\n{repo}/archive/refs/heads/main.zip")
+    return 0
+
+if sys.argv[1:] in (["--update"], ["update"]):
+    sys.exit(_run_update())
+
 import dns.exception
 import dns.resolver
 import requests
@@ -50,7 +76,7 @@ from urllib3.util.retry import Retry
 # CONFIG
 # ═══════════════════════════════════════════════════════════════════════════
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 CF_ASN = "AS13335"
 DEFAULT_THREADS = 10
 HTTP_TIMEOUT = 20
@@ -103,7 +129,7 @@ BANNER = r"""
   | |    | | (_| | | |  __/    | | | | (_| | (_|  __/ |   
   |_|    |_|\__,_|_|  \___|    |_|_|  \__,_|\___\___|_| 
 
-          v3.0.0  |  by huzaifa818  |  MIT License
+          v3.1.0  |  by huzaifa818  |  MIT License
           For authorized security testing only
 """
 
@@ -916,11 +942,12 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
         t.add_column("IP", style="bold cyan")
         t.add_column("ASN", style="yellow")
         t.add_column("CF?", justify="center")
-        t.add_column("Conf", justify="right")
+        t.add_column("Confidence", justify="left")
         for row in sorted(origins, key=lambda r: int(r["confidence"]), reverse=True):
             label = {"no": "[green]No[/green]", "likely": "[yellow]Maybe[/yellow]"}.get(
                 row["cf"], escape(row["cf"]))
-            t.add_row(row["ip"], row["asn"], label, f"{row['confidence']}%")
+            conf = int(row["confidence"]); bar = "█" * (conf // 10) + "░" * (10 - conf // 10)
+            t.add_row(escape(str(row["ip"])), escape(str(row["asn"])), label, f"[green]{bar}[/green] {conf}%")
         console.print(t)
 
     if result.subdomain_hits:
@@ -1000,6 +1027,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Force re-download of Cloudflare IP ranges")
     p.add_argument("--debug", action="store_true", help="Verbose debug output")
     p.add_argument("--quiet", action="store_true", help="Only print results")
+    p.add_argument("--no-color", action="store_true", help="Disable colored output")
+    p.add_argument("--update", action="store_true", help="Update FlareTracer to the latest version")
+    p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     return p
 
 
@@ -1025,6 +1055,8 @@ def main() -> None:
 
     _DEBUG = args.debug
     _QUIET = args.quiet
+    if args.no_color or not sys.stdout.isatty():
+        globals()["console"] = Console(no_color=True, highlight=False)
     signal.signal(signal.SIGINT, _sigint)
 
     if not _QUIET:

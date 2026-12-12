@@ -166,6 +166,19 @@ python flaretracer.py -t example.com --confirm-scope
 
 ---
 
+
+## 🔄 Updating
+
+Update FlareTracer to the latest version with one command:
+
+```bash
+python flaretracer.py --update
+```
+
+If you installed with `git clone`, this pulls the latest version automatically (local changes are never overwritten). If you downloaded the ZIP, it prints the download link for the newest version. After updating, run `pip install -r requirements.txt` again.
+
+Output is a colored banner, scan phases and result tables by default. Use `--quiet` for results only or `--no-color` to disable colors. JSON output stays clean for scripts.
+
 ## 📖 CLI Reference
 
 ```
