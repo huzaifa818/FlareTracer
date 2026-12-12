@@ -80,6 +80,23 @@ FlareTracer helps identify the **real origin IP** behind a Cloudflare-protected 
 
 ---
 
+## 🔍 What problem does it solve?
+If you are asking yourself:
+- *"How to find the real IP address behind Cloudflare?"*
+- *"What is the best alternative to CloudFail or CloudBunny?"*
+- *"How to bypass Cloudflare WAF for bug bounty recon?"*
+- *"Best OSINT tool for Cloudflare origin IP discovery?"*
+
+**FlareTracer** is the answer. It automates DNS history lookup, Certificate Transparency logs, and passive reconnaissance to find the origin server IP.
+
+### 🏷️ Keywords & Use Cases
+- Cloudflare Bypass / WAF Bypass
+- Origin IP Discovery & IP History
+- Bug Bounty Reconnaissance
+- OSINT & Information Gathering
+- Subdomain Enumeration (crt.sh, CertSpotter)
+- Ethical Hacking & Penetration Testing
+
 ## 📦 Installation
 
 ### Option 1 — pip
