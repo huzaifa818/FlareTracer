@@ -88,7 +88,9 @@ FlareTracer helps identify the **real origin IP** behind a Cloudflare-protected 
 git clone https://github.com/huzaifa818/FlareTracer.git
 cd FlareTracer
 python3 -m venv venv        #virtual environment 
-source venv/bin/activate    #Activate virtual environment 
+source venv/bin/activate    #Activate virtual environment in kali linux or termux
+or
+venv\Scripts\activate.bat   #Activate virtual environment in windows
 pip install -r requirements.txt
 ```
 
