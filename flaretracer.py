@@ -66,9 +66,11 @@ import dns.resolver
 import requests
 import urllib3
 from requests.adapters import HTTPAdapter
+from rich.align import Align
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
+from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 from urllib3.util.retry import Retry
@@ -77,7 +79,7 @@ from urllib3.util.retry import Retry
 # CONFIG
 # ═══════════════════════════════════════════════════════════════════════════
 
-VERSION = "3.2.1"
+VERSION = "3.2.2"
 CF_ASN = "AS13335"
 DEFAULT_THREADS = 10
 HTTP_TIMEOUT = 20
@@ -122,20 +124,7 @@ web web1 web2 host server host1
 mobile m api1 api2
 """.split()
 
-BANNER = r"""
-███████╗██╗      █████╗ ██████╗ ███████╗
-██╔════╝██║     ██╔══██╗██╔══██╗██╔════╝
-█████╗  ██║     ███████║██████╔╝█████╗
-██╔══╝  ██║     ██╔══██║██╔══██╗██╔══╝
-██║     ███████╗██║  ██║██║  ██║███████╗
-╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝
-████████╗██████╗  █████╗  ██████╗███████╗██████╗
-╚══██╔══╝██╔══██╗██╔══██╗██╔════╝██╔════╝██╔══██╗
-   ██║   ██████╔╝███████║██║     █████╗  ██████╔╝
-   ██║   ██╔══██╗██╔══██║██║     ██╔══╝  ██╔══██╗
-   ██║   ██║  ██║██║  ██║╚██████╗███████╗██║  ██║
-   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝╚══════╝╚═╝  ╚═╝
-""".strip("\n")
+BANNER = ">>>>>>  F L A R E   T R A C E R  <<<<<<"
 
 DISCLAIMER = (
     "[bold red]LEGAL:[/bold red] For authorized security testing only. "
@@ -196,20 +185,23 @@ def debug_exc(exc: BaseException, ctx: str = "") -> None:
         log_console.print(f"[dim]{_fmt(tb)}[/dim]")
 
 
-def green_line() -> None:
-    """Green separator line after each step, like the old FlareTracer."""
-    if not _QUIET and _RICH_OUTPUT:
-        log_console.print("[bold green]" + "─" * 64 + "[/bold green]")
-
-
 def section(title: str) -> None:
-    """Coloured scan phase line, FlareTracePro style."""
-    if not _QUIET:
-        log_console.print(f"\n[bold cyan][*][/bold cyan] [bold]{_fmt(title)}[/bold]")
+    """Phase heading: green line both sides, title centred in purple.
+
+    Like the original FlareTracer output:
+        ──────── Phase 1: Target Init ────────
+    """
+    if _QUIET:
+        return
+    if _RICH_OUTPUT:
+        log_console.print(Rule(Text(title, style="bold magenta"),
+                               characters="─", style="bold green"))
+    else:
+        log_console.print(f"[*] {title}")
 
 
 def print_banner() -> None:
-    console.print(Text(BANNER, style="bold bright_red"))
+    console.print(Align.center(Text(BANNER, style="bold bright_red")))
     console.print(
         f"[bold cyan]FlareTracer v{VERSION}[/bold cyan]  "
         "[dim]|[/dim]  [green]passive-first origin discovery[/green]  "
@@ -870,7 +862,7 @@ class ScanResult:
 
 
 def phase_init(target: str, cidrs: List[str]) -> ScanResult:
-    section("Phase 1/4 · Resolving target DNS")
+    section("Phase 1: Target Init")
     result = ScanResult(target)
     ip = resolve_host(target, retries=2)
     if not ip:
@@ -888,13 +880,12 @@ def phase_init(target: str, cidrs: List[str]) -> ScanResult:
         result.enriched.append({
             "ip": ip, "asn": asn_lookup(ip), "cf": "no", "confidence": "100",
         })
-    green_line()
     return result
 
 
 def phase_passive(result: ScanResult, censys: Optional[str],
                   shodan: Optional[str], st: Optional[str]) -> None:
-    section("Phase 2/4 · Collecting passive sources (CT logs + passive DNS)")
+    section("Phase 2: Passive Recon")
     data = gather_all_sources(result.target, censys, shodan, st)
     result.ct_names = data["names"]
     result.candidate_ips.update(data["ips"])
@@ -902,15 +893,13 @@ def phase_passive(result: ScanResult, censys: Optional[str],
     for ip, srcs in data.get("ip_sources", {}).items():
         result.ip_sources.setdefault(ip, set()).update(srcs)
     info(f"Passive: {len(data['names'])} names, {len(data['ips'])} IPs")
-    green_line()
 
 
 def phase_bruteforce(result: ScanResult, wordlist: List[str],
                      threads: int, cidrs: List[str]) -> None:
-    section("Phase 3/4 · Resolving discovered names")
+    section("Phase 3: Subdomain Resolution")
     if not wordlist:
         warn("Wordlist empty — skipping bruteforce")
-        green_line()
         return
     if len(wordlist) > MAX_BRUTEFORCE:
         warn(f"Wordlist {len(wordlist)} > {MAX_BRUTEFORCE}, capping")
@@ -940,14 +929,12 @@ def phase_bruteforce(result: ScanResult, wordlist: List[str],
     result.subdomain_hits = hits
     non_cf = sum(1 for h in hits if not h["behind_cloudflare"])
     info(f"{len(hits)} resolved — {non_cf} not behind CF")
-    green_line()
 
 
 def phase_enrich(result: ScanResult, cidrs: List[str]) -> None:
-    section("Phase 4/4 · Classifying IPs and scoring confidence")
+    section("Phase 4: Enrichment")
     if not result.candidate_ips:
         warn("No candidate IPs to enrich")
-        green_line()
         return
     info(f"Enriching {len(result.candidate_ips)} IPs")
     enriched = enrich_ips(list(result.candidate_ips), cidrs)
@@ -963,7 +950,6 @@ def phase_enrich(result: ScanResult, cidrs: List[str]) -> None:
         success(f"{len(origins)} potential origin IPs")
     else:
         warn("No non-CF IPs found")
-    green_line()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1045,16 +1031,16 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
         target_info.append(str(len(origins)),
                     style="bold green" if origins else "dim")
         console.print(Panel(target_info, title="[bold]Target[/bold]",
-                            border_style="cyan", expand=False))
-        green_line()
-
+                            border_style="cyan", expand=True))
+    
         if result.source_status:
-            sources = Table(title="Passive sources", title_style="bold cyan",
-                            header_style="bold magenta", border_style="dim")
-            sources.add_column("Source")
-            sources.add_column("Status")
-            sources.add_column("Names", justify="right")
-            sources.add_column("IPs", justify="right")
+            sources = Table(title="Passive sources", title_style="bold cyan", title_justify="center",
+                            header_style="bold magenta", border_style="dim",
+                            expand=True, padding=(0, 1), show_lines=True)
+            sources.add_column("Source", ratio=3, overflow="fold")
+            sources.add_column("Status", ratio=4, overflow="fold")
+            sources.add_column("Names", justify="right", ratio=1)
+            sources.add_column("IPs", justify="right", ratio=1)
             for name, st in sorted(result.source_status.items()):
                 status = str(st.get("status", ""))
                 style = ("green" if status == "results"
@@ -1064,21 +1050,21 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
                                 Text(str(st.get("ips", 0))))
             console.print(sources)
 
-        table = Table(title="IP evidence", title_style="bold cyan",
+        table = Table(title="IP evidence", title_style="bold cyan", title_justify="center",
                       header_style="bold magenta", border_style="cyan",
-                      row_styles=["", "on grey11"])
-        table.add_column("IP", style="bold")
-        table.add_column("Type")
-        table.add_column("Confidence", justify="left")
-        table.add_column("ASN")
-        table.add_column("Sources")
+                      expand=True, padding=(0, 1), show_lines=True)
+        table.add_column("IP", style="bold", ratio=4, min_width=16, overflow="fold")
+        table.add_column("Type", ratio=2, overflow="fold")
+        table.add_column("Confidence", justify="left", ratio=3, overflow="fold")
+        table.add_column("ASN", ratio=3, overflow="fold")
+        table.add_column("Sources", ratio=2, overflow="fold")
         ordered = sorted(result.enriched,
                          key=lambda r: (r["cf"] == "yes",
                                         -int(r["confidence"])))
         for row in ordered:
             conf = int(row["confidence"])
             is_cf = row["cf"] == "yes"
-            bar = "█" * round(conf / 10) + "░" * (10 - round(conf / 10))
+            bar = "█" * round(conf / 20) + "░" * (5 - round(conf / 20))
             kind = ("Cloudflare edge" if is_cf
                     else "★ origin candidate" if row["cf"] == "no"
                     else "★ maybe origin")
@@ -1089,7 +1075,7 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
                 Text(f"{bar} {conf}% {_confidence_label(conf)}",
                      style=_confidence_style(conf, is_cf)),
                 Text(str(row["asn"])),
-                Text(str(row.get("sources", "-"))),
+                Text(str(row.get("sources", "-")).replace(", ", " · ")),
             )
         if not ordered:
             table.add_row("-", "No candidate addresses found", "-", "-", "-")
@@ -1100,11 +1086,11 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
             shown = result.subdomain_hits[:cap]
             t = Table(title=f"Resolved subdomains ({len(shown)}/"
                             f"{len(result.subdomain_hits)})",
-                      title_style="bold cyan", header_style="bold magenta",
-                      border_style="dim", row_styles=["", "on grey11"])
-            t.add_column("Host", style="cyan")
-            t.add_column("IP")
-            t.add_column("Type", justify="center")
+                      title_style="bold cyan", title_justify="center", header_style="bold magenta",
+                      border_style="dim", expand=True, padding=(0, 1), show_lines=True)
+            t.add_column("Host", style="cyan", ratio=5, overflow="fold")
+            t.add_column("IP", ratio=4, overflow="fold")
+            t.add_column("Type", justify="center", ratio=2, overflow="fold")
             for h in shown:
                 tag = ("[red]Cloudflare[/red]" if h["behind_cloudflare"]
                        else "[bold green]★ origin?[/bold green]")
@@ -1134,7 +1120,7 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
                            "have no history yet.", style="yellow")
             border = "yellow"
         console.print(Panel(summary, title="[bold]Summary[/bold]",
-                            border_style=border, expand=False))
+                            border_style=border, expand=True))
         console.print()
 
     if out_file:
