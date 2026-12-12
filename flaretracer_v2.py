@@ -24,6 +24,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 
+os.environ.setdefault("CLOUDFAIL_CACHE", str(Path.home() / ".cache" / "flaretracer"))
+
 import dns.exception
 import dns.resolver
 
@@ -376,6 +378,30 @@ footer{{margin:26px 0;color:#91a4bd;font-size:13px}}
 </main></body></html>"""
 
 
+def render_text(reports: list[dict[str, Any]], failures: list[dict[str, str]]) -> str:
+    lines = [f"FlareTracer v{VERSION} | authorized assessment only"]
+    for report in reports:
+        lines.extend([
+            "",
+            f"Target: {report['target']}",
+            f"Behind Cloudflare: {report['behind_cloudflare']}",
+            f"Target addresses: {', '.join(report['target_addresses'])}",
+            f"Potential origin candidates: {len(report['potential_origins'])}",
+            "IP evidence:",
+        ])
+        if not report["candidates"]:
+            lines.append("  No candidate addresses found.")
+        for item in report["candidates"]:
+            lines.append(
+                f"  {item['ip']:<39} {item['classification']:<30} "
+                f"{item['confidence_score']:>3}% {item['confidence_label']} "
+                f"[{', '.join(item['sources'])}]"
+            )
+    for failure in failures:
+        lines.extend(["", f"ERROR {failure['target']}: {failure['error']}"])
+    return "\n".join(lines) + "\n"
+
+
 def render_csv(reports: list[dict[str, Any]]) -> str:
     stream = io.StringIO()
     fields = ["target", "ip", "ip_version", "classification", "confidence_score",
@@ -444,6 +470,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"At most {MAX_TARGETS} targets may be assessed in one run.")
     if args.wordlist and not args.resolve_subdomains:
         parser.error("--wordlist requires --resolve-subdomains.")
+    if args.output == "html" and len(args.target) != 1:
+        parser.error("HTML output currently supports one target per report.")
     try:
         allowed = load_scope_file(args.scope_file)
         targets = [normalize_domain(item) for item in args.target]
@@ -480,20 +508,13 @@ def main(argv: list[str] | None = None) -> int:
     elif args.output == "csv":
         rendered = render_csv(reports)
     else:
-        for report in reports:
-            print(f"\nTarget: {report['target']}")
-            print(f"Behind Cloudflare: {report['behind_cloudflare']}")
-            print(f"Potential candidates: {len(report['potential_origins'])}")
-            for candidate in report["candidates"]:
-                print(f"  {candidate['ip']:>39}  {candidate['classification']:<28} "
-                      f"{candidate['confidence_score']:>3}%  {candidate['confidence_label']}")
-        rendered = ""
+        rendered = render_text(reports, failures)
 
     if args.output_file:
         write_output(args.output_file, rendered)
         print(f"\n[+] Saved {args.output.upper()} report to {Path(args.output_file).resolve()}")
     elif rendered:
-        print(rendered)
+        print(rendered, end="" if rendered.endswith("\n") else "\n")
     return 2 if failures and not reports else (1 if not any(r["potential_origins"] for r in reports) else 0)
 
 
