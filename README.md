@@ -6,16 +6,18 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-3.0.0-green.svg)](https://github.com/huzaifa818/FlareTracer/releases)
 
-```
-  ______ _                 ______                    _
- |  ____| |               |  ____|                  | |
- | |__  | | __ _ _ __ ___ | |__ _ __ __ _  ___ ___  | |_ ___ _ __
- |  __| | |/ _` | '__/ _ \|  __| '__/ _` |/ __/ _ \ | __/ _ \ '__|
- | |    | | (_| | | |  __/| |  | | | (_| | (_|  __/ | ||  __/ |
- |_|    |_|\__,_|_|  \___||_|  |_|  \__,_|\___\___|  \__\___|_|
-
-          v3.0.0  |  by huzaifa818  |  MIT License
-```
+<div align="center">
+  <pre style="color: #58a6ff; font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 14px; line-height: 1.2; background: transparent; text-align: left; display: inline-block;">
+   ______ _                 _______                      
+  |  ____| |               |__   __|                     
+  | |__  | | __ _ _ __ ___     | |_ __ __ _  ___ ___ _ __ 
+  |  __| | |/ _` | '__/ _ \    | | '__/ _` |/ __/ _ \ '__|
+  | |    | | (_| | | |  __/    | | | | (_| | (_|  __/ |   
+  |_|    |_|\__,_|_|  \___|    |_|_|  \__,_|\___\___|_|   
+  </pre>
+  
+  **v3.0.0** | **by huzaifa818** | **MIT License**
+</div>
 
 ---
 
