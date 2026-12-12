@@ -36,15 +36,6 @@ MAX_TARGETS = 25
 MAX_WORDLIST_ENTRIES = 1500
 DEFAULT_WORKERS = 8
 MAX_WORKERS = 30
-PASSIVE_DNS_SOURCES = {"hackertarget", "alienvault", "viewdns", "shodan", "censys"}
-SOURCE_FUNCTIONS: tuple[tuple[str, Callable[..., Any]], ...] = (
-    ("crt.sh", legacy.src_crtsh),
-    ("CertSpotter", legacy.src_certspotter),
-    ("AnubisDB", legacy.src_anubisdb),
-    ("RapidDNS", legacy.src_rapiddns),
-)
-
-
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
 
@@ -270,7 +261,6 @@ def scan_domain(domain: str, cidrs: list[str], args: argparse.Namespace) -> dict
     candidates: list[dict[str, Any]] = []
     for ip in sorted(all_ips, key=lambda item: (ipaddress.ip_address(item).version, item)):
         cf_ip = legacy.is_cf_ip(ip, cidrs)
-        providers = sorted(source_evidence[ip] - {"dns", "targetdns"})
         has_dns = bool(dns_by_ip.get(ip))
         direct = ip in target_ips and not cf_ip
         score, label = confidence_for(source_evidence[ip], has_dns, cf_ip, direct)
@@ -439,6 +429,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="flaretracer-v2",
         description="FlareTracer v2 - passive-first, authorized origin exposure assessment."
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("-t", "--target", action="append", required=True,
                         help="Authorized domain. Repeat -t to assess multiple domains.")
     parser.add_argument("--confirm-scope", action="store_true", required=True,
@@ -505,9 +496,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.output == "json":
         rendered = json.dumps({"reports": reports, "failures": failures}, indent=2, sort_keys=True)
     elif args.output == "html":
-        if len(reports) != 1:
-            parser.error("HTML output currently supports one target per report.")
-        rendered = render_html(reports[0]) if reports else "<h1>No report generated</h1>"
+        if reports:
+            rendered = render_html(reports[0])
+        else:
+            details = "".join(
+                f"<li>{html.escape(item['target'])}: {html.escape(item['error'])}</li>"
+                for item in failures
+            )
+            rendered = (
+                "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+                "<title>FlareTracer report unavailable</title>"
+                "<body><h1>No report generated</h1><ul>" + details + "</ul></body></html>"
+            )
     elif args.output == "csv":
         rendered = render_csv(reports)
     else:
