@@ -176,3 +176,51 @@ def test_cli_accepts_repeated_targets():
         "-t", "example.com", "-t", "example.org", "--confirm-scope"
     ])
     assert args.target == ["example.com", "example.org"]
+
+
+def test_collect_sources_tracks_name_and_ip_provenance(monkeypatch):
+    monkeypatch.setattr(v2.legacy, "src_crtsh", lambda domain: ["www.example.com"])
+    monkeypatch.setattr(v2.legacy, "src_certspotter", lambda domain: ["api.example.com"])
+    monkeypatch.setattr(v2.legacy, "src_anubisdb", lambda domain: [])
+    monkeypatch.setattr(v2.legacy, "src_rapiddns", lambda domain: [])
+    monkeypatch.setattr(v2.legacy, "src_hackertarget",
+                        lambda domain: (["mail.example.com"], ["8.8.8.8"]))
+    monkeypatch.setattr(v2.legacy, "src_alienvault", lambda domain: ["1.1.1.1"])
+    monkeypatch.setattr(v2.legacy, "src_viewdns", lambda domain: [])
+
+    names, ip_evidence, name_evidence, statuses = v2.collect_sources(
+        "example.com", None, None, None
+    )
+    assert names == {"www.example.com", "api.example.com", "mail.example.com"}
+    assert name_evidence["www.example.com"] == {"crtsh"}
+    assert name_evidence["api.example.com"] == {"certspotter"}
+    assert name_evidence["mail.example.com"] == {"hackertarget"}
+    assert ip_evidence["8.8.8.8"] == {"hackertarget"}
+    assert ip_evidence["1.1.1.1"] == {"alienvaultotx"}
+    assert statuses["Censys"]["status"] == "not configured"
+
+
+def test_scan_domain_links_discovered_names_to_current_dns(monkeypatch):
+    monkeypatch.setattr(v2, "resolve_records", lambda host: [
+        {"host": host, "ip": "104.16.1.1", "record_type": "A"}
+    ])
+    monkeypatch.setattr(v2, "collect_sources", lambda *args: (
+        {"www.example.com"}, {}, {"www.example.com": {"crtsh", "certspotter"}},
+        {"crt.sh": {"status": "results", "names": "1", "ips": "0"}}
+    ))
+    monkeypatch.setattr(v2, "resolve_hosts", lambda hosts, workers: [
+        {"host": "www.example.com", "ip": "8.8.8.8", "record_type": "A"}
+    ])
+    monkeypatch.setattr(v2.legacy, "is_cf_ip", lambda ip, cidrs: ip == "104.16.1.1")
+
+    args = SimpleNamespace(
+        no_verify_ssl=False, tor=False, censys_token=None, shodan_key=None,
+        securitytrails_key=None, resolve_subdomains=False, wordlist=None,
+        workers=2, asn=False,
+    )
+    report = v2.scan_domain("example.com", ["104.16.0.0/13"], args)
+    candidate = next(item for item in report["candidates"] if item["ip"] == "8.8.8.8")
+    assert candidate["sources"] == ["certspotter", "crtsh", "dns"]
+    assert candidate["current_dns_names"] == ["www.example.com"]
+    assert candidate["confidence_label"] == "high"
+    assert report["behind_cloudflare"] is True
