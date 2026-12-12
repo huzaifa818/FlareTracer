@@ -160,3 +160,62 @@ def test_load_wordlist_custom(tmp_path):
 def test_load_wordlist_missing_file():
     result = ft.load_wordlist("/nonexistent/path/xyz.txt")
     assert result == []
+
+def _sample_result():
+    r = ft.ScanResult("example.com", resolved_ip="104.21.1.1", is_cf=True)
+    r.ct_names = ["www.example.com", "mail.example.com"]
+    r.subdomain_hits = [
+        {"host": "mail.example.com", "ip": "203.0.113.10",
+         "behind_cloudflare": False},
+        {"host": "www.example.com", "ip": "104.21.1.1",
+         "behind_cloudflare": True},
+    ]
+    r.candidate_ips = {"104.21.1.1", "203.0.113.10"}
+    r.enriched = [
+        {"ip": "104.21.1.1", "asn": "AS13335", "cf": "yes",
+         "confidence": "95", "sources": "dns, targetdns"},
+        {"ip": "203.0.113.10", "asn": "AS64500 Example ISP", "cf": "no",
+         "confidence": "90", "sources": "certspotter, dns"},
+    ]
+    r.source_status = {
+        "crtsh": {"status": "results", "names": 2, "ips": 0},
+        "censys": {"status": "skipped (no key)", "names": 0, "ips": 0},
+    }
+    return r
+
+
+def test_render_json_is_clean(capsys):
+    ft.render(_sample_result(), "json", None)
+    out = capsys.readouterr().out
+    import json as _json
+    data = _json.loads(out)  # must parse: no banner/log pollution
+    assert data["target"] == "example.com"
+    assert data["source_status"]["crtsh"]["names"] == 2
+
+
+def test_render_plain_fallback(capsys, monkeypatch):
+    monkeypatch.setattr(ft, "_RICH_OUTPUT", False)
+    ft.render(_sample_result(), "text", None)
+    out = capsys.readouterr().out
+    assert "origin_candidate" in out
+    assert "Best candidate: 203.0.113.10" in out
+    assert "█" not in out
+
+
+def test_render_rich_panels(capsys, monkeypatch):
+    from rich.console import Console
+    monkeypatch.setattr(ft, "_RICH_OUTPUT", True)
+    monkeypatch.setattr(ft, "console",
+                        Console(width=110, force_terminal=False,
+                                no_color=True, highlight=False))
+    ft.render(_sample_result(), "text", None)
+    out = capsys.readouterr().out
+    for needle in ("Target", "Passive sources", "IP evidence", "Summary",
+                   "origin candidate", "203.0.113.10"):
+        assert needle in out
+
+
+def test_confidence_label():
+    assert ft._confidence_label(90) == "strong"
+    assert ft._confidence_label(57) == "moderate"
+    assert ft._confidence_label(10) == "low"

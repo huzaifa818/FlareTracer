@@ -3,7 +3,7 @@
 FlareTracer — Cloudflare origin IP discovery (authorized scope only)
 
 Author: huzaifa818
-Version: 3.1.0
+Version: 3.2.0
 License: MIT
 Repository: https://github.com/huzaifa818/FlareTracer
 
@@ -70,13 +70,14 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 from urllib3.util.retry import Retry
 
 # ═══════════════════════════════════════════════════════════════════════════
 # CONFIG
 # ═══════════════════════════════════════════════════════════════════════════
 
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 CF_ASN = "AS13335"
 DEFAULT_THREADS = 10
 HTTP_TIMEOUT = 20
@@ -122,16 +123,19 @@ mobile m api1 api2
 """.split()
 
 BANNER = r"""
-   ______ _                 _______                      
-  |  ____| |               |__   __|                     
-  | |__  | | __ _ _ __ ___     | |_ __ __ _  ___ ___ _ __ 
-  |  __| | |/ _` | '__/ _ \    | | '__/ _` |/ __/ _ \ '__|
-  | |    | | (_| | | |  __/    | | | | (_| | (_|  __/ |   
-  |_|    |_|\__,_|_|  \___|    |_|_|  \__,_|\___\___|_| 
-
-          v3.1.0  |  by huzaifa818  |  MIT License
-          For authorized security testing only
-"""
+███████╗██╗      █████╗ ██████╗ ███████╗
+██╔════╝██║     ██╔══██╗██╔══██╗██╔════╝
+█████╗  ██║     ███████║██████╔╝█████╗
+██╔══╝  ██║     ██╔══██║██╔══██╗██╔══╝
+██║     ███████╗██║  ██║██║  ██║███████╗
+╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝
+████████╗██████╗  █████╗  ██████╗███████╗██████╗
+╚══██╔══╝██╔══██╗██╔══██╗██╔════╝██╔════╝██╔══██╗
+   ██║   ██████╔╝███████║██║     █████╗  ██████╔╝
+   ██║   ██╔══██╗██╔══██║██║     ██╔══╝  ██╔══██╗
+   ██║   ██║  ██║██║  ██║╚██████╗███████╗██║  ██║
+   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝╚══════╝╚═╝  ╚═╝
+""".strip("\n")
 
 DISCLAIMER = (
     "[bold red]LEGAL:[/bold red] For authorized security testing only. "
@@ -143,9 +147,11 @@ DISCLAIMER = (
 # LOGGER
 # ═══════════════════════════════════════════════════════════════════════════
 
-console = Console()
+console = Console(highlight=False)
+log_console = console
 _DEBUG = False
 _QUIET = False
+_RICH_OUTPUT = True
 
 
 def _ts() -> str:
@@ -158,41 +164,54 @@ def _fmt(msg: str) -> str:
 
 def info(msg: str) -> None:
     if not _QUIET:
-        console.print(f"[dim]{_ts()}[/dim] [cyan]{_fmt(msg)}[/cyan]")
+        log_console.print(f"[dim]{_ts()}[/dim] [cyan]{_fmt(msg)}[/cyan]")
 
 
 def success(msg: str) -> None:
     if not _QUIET:
-        console.print(f"[dim]{_ts()}[/dim] [bold green]✓[/bold green] {_fmt(msg)}")
+        log_console.print(f"[dim]{_ts()}[/dim] [bold green]✓[/bold green] {_fmt(msg)}")
 
 
 def warn(msg: str) -> None:
     if not _QUIET:
-        console.print(f"[dim]{_ts()}[/dim] [bold yellow]![/bold yellow] {_fmt(msg)}")
+        log_console.print(f"[dim]{_ts()}[/dim] [bold yellow]![/bold yellow] {_fmt(msg)}")
 
 
 def error(msg: str) -> None:
-    console.print(f"[dim]{_ts()}[/dim] [bold red]✗[/bold red] {_fmt(msg)}")
+    log_console.print(f"[dim]{_ts()}[/dim] [bold red]✗[/bold red] {_fmt(msg)}")
 
 
 def debug(msg: str) -> None:
     if _DEBUG:
-        console.print(f"[dim]{_ts()} [DEBUG] {_fmt(msg)}[/dim]")
+        log_console.print(f"[dim]{_ts()} [DEBUG] {_fmt(msg)}[/dim]")
 
 
 def debug_exc(exc: BaseException, ctx: str = "") -> None:
     if not _DEBUG:
         return
     prefix = f"[{ctx}] " if ctx else ""
-    console.print(f"[dim]{_ts()} [TRACE] {_fmt(prefix)}{type(exc).__name__}: {_fmt(str(exc))}[/dim]")
+    log_console.print(f"[dim]{_ts()} [TRACE] {_fmt(prefix)}{type(exc).__name__}: {_fmt(str(exc))}[/dim]")
     if exc.__traceback__:
         tb = "".join(traceback.format_tb(exc.__traceback__))
-        console.print(f"[dim]{_fmt(tb)}[/dim]")
+        log_console.print(f"[dim]{_fmt(tb)}[/dim]")
 
 
 def section(title: str) -> None:
+    """Coloured scan phase line, FlareTracePro style."""
     if not _QUIET:
-        console.rule(f"[bold blue]{_fmt(title)}[/bold blue]")
+        log_console.print(f"\n[bold cyan][*][/bold cyan] [bold]{_fmt(title)}[/bold]")
+
+
+def print_banner() -> None:
+    console.print(Text(BANNER, style="bold orange3"))
+    console.print(
+        f"[bold cyan]FlareTracer v{VERSION}[/bold cyan]  "
+        "[dim]|[/dim]  [green]passive-first origin discovery[/green]  "
+        "[dim]|[/dim]  [yellow]authorized assessment only[/yellow]")
+    console.print(
+        "[dim]CT logs + passive DNS -> candidate origin IPs behind "
+        "Cloudflare. A candidate is evidence, not proof.[/dim]\n")
+    console.print(DISCLAIMER)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -695,6 +714,8 @@ def gather_all_sources(domain: str, censys: Optional[str],
                        shodan: Optional[str], st: Optional[str]) -> Dict[str, Any]:
     names: Set[str] = set()
     ips: Set[str] = set()
+    source_status: Dict[str, Dict[str, Any]] = {}
+    ip_sources: Dict[str, Set[str]] = {}
 
     def run_crtsh(): return ("crtsh", src_crtsh(domain))
     def run_certspotter(): return ("certspotter", src_certspotter(domain))
@@ -716,29 +737,46 @@ def gather_all_sources(domain: str, censys: Optional[str],
                 debug_exc(exc, "source")
                 continue
             if isinstance(result, dict):
-                names.update(result.get("names", []))
-                ips.update(result.get("ips", []))
+                got_names = list(result.get("names", []))
+                got_ips = list(result.get("ips", []))
+            elif src in ("alienvault", "viewdns"):
+                got_names, got_ips = [], list(result)
             else:
-                if src in ("alienvault", "viewdns"):
-                    ips.update(result)
-                else:
-                    names.update(result)
-            info(f"[{src}] done")
+                got_names, got_ips = list(result), []
+            names.update(got_names)
+            ips.update(got_ips)
+            for ip in got_ips:
+                ip_sources.setdefault(ip, set()).add(src)
+            source_status[src] = {
+                "status": "results" if (got_names or got_ips) else "no results",
+                "names": len(set(got_names)), "ips": len(set(got_ips)),
+            }
+            info(f"[{src}] {len(set(got_names))} names, {len(set(got_ips))} IPs")
 
-    if censys:
-        c = src_censys(domain, censys)
-        ips.update(c)
-        info(f"[censys] {len(c)} IPs")
-    if shodan:
-        s = src_shodan(domain, shodan)
-        ips.update(s)
-        info(f"[shodan] {len(s)} IPs")
-    if st:
-        st_subs = src_securitytrails(domain, st)
-        names.update(st_subs)
-        info(f"[securitytrails] {len(st_subs)} names")
+    for src, key, fn, kind in (
+            ("censys", censys, src_censys, "ips"),
+            ("shodan", shodan, src_shodan, "ips"),
+            ("securitytrails", st, src_securitytrails, "names")):
+        if not key:
+            source_status[src] = {"status": "skipped (no key)",
+                                  "names": 0, "ips": 0}
+            continue
+        got = fn(domain, key)  # type: ignore[operator]
+        if kind == "ips":
+            ips.update(got)
+            for ip in got:
+                ip_sources.setdefault(ip, set()).add(src)
+            source_status[src] = {"status": "results" if got else "no results",
+                                  "names": 0, "ips": len(set(got))}
+        else:
+            names.update(got)
+            source_status[src] = {"status": "results" if got else "no results",
+                                  "names": len(set(got)), "ips": 0}
+        info(f"[{src}] {len(set(got))} {kind}")
 
-    return {"names": sorted(names), "ips": sorted(ips)}
+    return {"names": sorted(names), "ips": sorted(ips),
+            "source_status": source_status,
+            "ip_sources": {k: sorted(v) for k, v in ip_sources.items()}}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -808,6 +846,8 @@ class ScanResult:
     subdomain_hits: List[Dict[str, Any]] = field(default_factory=list)
     candidate_ips: Set[str] = field(default_factory=set)
     enriched: List[Dict[str, str]] = field(default_factory=list)
+    source_status: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    ip_sources: Dict[str, Set[str]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -819,11 +859,12 @@ class ScanResult:
             "candidate_ips": sorted(self.candidate_ips),
             "enriched": self.enriched,
             "potential_origins": [e for e in self.enriched if e["cf"] != "yes"],
+            "source_status": self.source_status,
         }
 
 
 def phase_init(target: str, cidrs: List[str]) -> ScanResult:
-    section("Phase 1: Target Init")
+    section("Phase 1/4 · Resolving target DNS")
     result = ScanResult(target)
     ip = resolve_host(target, retries=2)
     if not ip:
@@ -837,6 +878,7 @@ def phase_init(target: str, cidrs: List[str]) -> ScanResult:
     else:
         warn("NOT behind Cloudflare — the resolved IP itself is the origin")
         result.candidate_ips.add(ip)
+        result.ip_sources.setdefault(ip, set()).add("targetdns")
         result.enriched.append({
             "ip": ip, "asn": asn_lookup(ip), "cf": "no", "confidence": "100",
         })
@@ -845,16 +887,19 @@ def phase_init(target: str, cidrs: List[str]) -> ScanResult:
 
 def phase_passive(result: ScanResult, censys: Optional[str],
                   shodan: Optional[str], st: Optional[str]) -> None:
-    section("Phase 2: Passive Recon")
+    section("Phase 2/4 · Collecting passive sources (CT logs + passive DNS)")
     data = gather_all_sources(result.target, censys, shodan, st)
     result.ct_names = data["names"]
     result.candidate_ips.update(data["ips"])
+    result.source_status = data.get("source_status", {})
+    for ip, srcs in data.get("ip_sources", {}).items():
+        result.ip_sources.setdefault(ip, set()).update(srcs)
     info(f"Passive: {len(data['names'])} names, {len(data['ips'])} IPs")
 
 
 def phase_bruteforce(result: ScanResult, wordlist: List[str],
                      threads: int, cidrs: List[str]) -> None:
-    section("Phase 3: Subdomain Resolution")
+    section("Phase 3/4 · Resolving discovered names")
     if not wordlist:
         warn("Wordlist empty — skipping bruteforce")
         return
@@ -880,6 +925,7 @@ def phase_bruteforce(result: ScanResult, wordlist: List[str],
             continue
         in_cf = is_cf_ip(ip, cidrs)
         result.candidate_ips.add(ip)
+        result.ip_sources.setdefault(ip, set()).add("dns")
         hits.append({"host": host, "ip": ip, "behind_cloudflare": in_cf})
     hits.sort(key=lambda h: (h["behind_cloudflare"], h["host"]))
     result.subdomain_hits = hits
@@ -888,7 +934,7 @@ def phase_bruteforce(result: ScanResult, wordlist: List[str],
 
 
 def phase_enrich(result: ScanResult, cidrs: List[str]) -> None:
-    section("Phase 4: Enrichment")
+    section("Phase 4/4 · Classifying IPs and scoring confidence")
     if not result.candidate_ips:
         warn("No candidate IPs to enrich")
         return
@@ -898,6 +944,8 @@ def phase_enrich(result: ScanResult, cidrs: List[str]) -> None:
     for e in result.enriched:
         if e["ip"] not in seen:
             enriched.append(e)
+    for e in enriched:
+        e["sources"] = ", ".join(sorted(result.ip_sources.get(e["ip"], []))) or "-"
     result.enriched = enriched
     origins = [e for e in enriched if e["cf"] != "yes"]
     if origins:
@@ -910,61 +958,171 @@ def phase_enrich(result: ScanResult, cidrs: List[str]) -> None:
 # RENDERING
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _confidence_label(conf: int) -> str:
+    if conf >= 80:
+        return "strong"
+    if conf >= 65:
+        return "high"
+    if conf >= 45:
+        return "moderate"
+    return "low"
+
+
+def _confidence_style(conf: int, is_cf: bool) -> str:
+    if is_cf:
+        return "dim"
+    if conf >= 80:
+        return "bold green"
+    if conf >= 65:
+        return "green"
+    if conf >= 45:
+        return "bold yellow"
+    return "yellow"
+
+
+def _render_plain(result: ScanResult, origins: List[Dict[str, str]]) -> None:
+    """Plain fallback for pipes/redirects: no banner, no colours, no boxes."""
+    print(f"FlareTracer v{VERSION} | {result.target}")
+    print(f"Cloudflare: {'yes' if result.is_cf else 'no'}")
+    print(f"Resolved IP: {result.resolved_ip or 'N/A'}")
+    print(f"Passive names: {len(result.ct_names)}  "
+          f"Subdomain hits: {len(result.subdomain_hits)}  "
+          f"Candidate IPs: {len(result.candidate_ips)}")
+    for row in sorted(result.enriched,
+                      key=lambda r: (r["cf"] == "yes",
+                                     -int(r["confidence"]))):
+        kind = "cloudflare_edge" if row["cf"] == "yes" else "origin_candidate"
+        print(f"{row['ip']}  {kind}  {row['confidence']}%  "
+              f"ASN:{row['asn']}  [{row.get('sources', '-')}]")
+    if origins:
+        best = max(origins, key=lambda r: int(r["confidence"]))
+        print(f"Best candidate: {best['ip']} ({best['confidence']}%)")
+    else:
+        print("No origin candidates found.")
+
+
 def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
     data = result.to_dict()
+    origins = [e for e in result.enriched if e["cf"] != "yes"]
     if fmt == "json":
+        # Machine output stays clean: JSON only on stdout.
         text = json.dumps(data, indent=2, sort_keys=True)
-        console.print(text)
+        print(text)
         if out_file:
             Path(out_file).write_text(text, encoding="utf-8")
-            info(f"JSON saved to {out_file}")
         return
 
-    console.print()
-    cf_status = "[green]Yes[/green]" if result.is_cf else "[yellow]No[/yellow]"
-    origins = [e for e in result.enriched if e["cf"] != "yes"]
-    summary = "\n".join([
-        f"[bold]Target:[/bold]            {escape(result.target)}",
-        f"[bold]Resolved IP:[/bold]       {result.resolved_ip or 'N/A'}",
-        f"[bold]Behind Cloudflare:[/bold] {cf_status}",
-        f"[bold]CT/Passive Names:[/bold]  {len(result.ct_names)}",
-        f"[bold]Subdomain Hits:[/bold]    {len(result.subdomain_hits)}",
-        f"[bold]Candidate IPs:[/bold]     {len(result.candidate_ips)}",
-        f"[bold]Potential Origins:[/bold] "
-        f"[{'green' if origins else 'yellow'}]{len(origins)}[/]",
-    ])
-    console.print(Panel(summary, title="[bold blue]Scan Summary[/bold blue]"))
-
-    if origins:
+    if not _RICH_OUTPUT:
+        _render_plain(result, origins)
+    else:
         console.print()
-        t = Table(title="[bold green]Potential Origin IPs[/bold green]",
-                  header_style="bold magenta")
-        t.add_column("IP", style="bold cyan")
-        t.add_column("ASN", style="yellow")
-        t.add_column("CF?", justify="center")
-        t.add_column("Confidence", justify="left")
-        for row in sorted(origins, key=lambda r: int(r["confidence"]), reverse=True):
-            label = {"no": "[green]No[/green]", "likely": "[yellow]Maybe[/yellow]"}.get(
-                row["cf"], escape(row["cf"]))
-            conf = int(row["confidence"]); bar = "█" * (conf // 10) + "░" * (10 - conf // 10)
-            t.add_row(escape(str(row["ip"])), escape(str(row["asn"])), label, f"[green]{bar}[/green] {conf}%")
-        console.print(t)
+        cf_text = "yes" if result.is_cf else "no"
+        info = Text()
+        info.append("Target            ", style="bold")
+        info.append(f"{result.target}\n", style="bold cyan")
+        info.append("Cloudflare        ", style="bold")
+        info.append(f"{cf_text}\n",
+                    style="bold green" if result.is_cf else "bold red")
+        info.append("Target addresses  ", style="bold")
+        info.append(f"{result.resolved_ip or 'N/A'}\n")
+        info.append("Passive names     ", style="bold")
+        info.append(f"{len(result.ct_names)}\n")
+        info.append("Subdomain hits    ", style="bold")
+        info.append(f"{len(result.subdomain_hits)}\n")
+        info.append("Origin candidates ", style="bold")
+        info.append(str(len(origins)),
+                    style="bold green" if origins else "dim")
+        console.print(Panel(info, title="[bold]Target[/bold]",
+                            border_style="cyan", expand=False))
 
-    if result.subdomain_hits:
+        if result.source_status:
+            sources = Table(title="Passive sources", title_style="bold cyan",
+                            header_style="bold magenta", border_style="dim")
+            sources.add_column("Source")
+            sources.add_column("Status")
+            sources.add_column("Names", justify="right")
+            sources.add_column("IPs", justify="right")
+            for name, st in sorted(result.source_status.items()):
+                status = str(st.get("status", ""))
+                style = ("green" if status == "results"
+                         else "red" if status.startswith("error") else "dim")
+                sources.add_row(Text(str(name)), Text(status, style=style),
+                                Text(str(st.get("names", 0))),
+                                Text(str(st.get("ips", 0))))
+            console.print(sources)
+
+        table = Table(title="IP evidence", title_style="bold cyan",
+                      header_style="bold magenta", border_style="cyan",
+                      row_styles=["", "on grey11"])
+        table.add_column("IP", style="bold")
+        table.add_column("Type")
+        table.add_column("Confidence", justify="left")
+        table.add_column("ASN")
+        table.add_column("Sources")
+        ordered = sorted(result.enriched,
+                         key=lambda r: (r["cf"] == "yes",
+                                        -int(r["confidence"])))
+        for row in ordered:
+            conf = int(row["confidence"])
+            is_cf = row["cf"] == "yes"
+            bar = "█" * round(conf / 10) + "░" * (10 - round(conf / 10))
+            kind = ("Cloudflare edge" if is_cf
+                    else "★ origin candidate" if row["cf"] == "no"
+                    else "★ maybe origin")
+            table.add_row(
+                Text(str(row["ip"]),
+                     style="dim" if is_cf else "bold green"),
+                Text(kind, style="dim" if is_cf else "bold green"),
+                Text(f"{bar} {conf}% {_confidence_label(conf)}",
+                     style=_confidence_style(conf, is_cf)),
+                Text(str(row["asn"])),
+                Text(str(row.get("sources", "-"))),
+            )
+        if not ordered:
+            table.add_row("-", "No candidate addresses found", "-", "-", "-")
+        console.print(table)
+
+        if result.subdomain_hits:
+            cap = MAX_SUBDOMAIN_DISPLAY
+            shown = result.subdomain_hits[:cap]
+            t = Table(title=f"Resolved subdomains ({len(shown)}/"
+                            f"{len(result.subdomain_hits)})",
+                      title_style="bold cyan", header_style="bold magenta",
+                      border_style="dim", row_styles=["", "on grey11"])
+            t.add_column("Host", style="cyan")
+            t.add_column("IP")
+            t.add_column("Type", justify="center")
+            for h in shown:
+                tag = ("[red]Cloudflare[/red]" if h["behind_cloudflare"]
+                       else "[bold green]★ origin?[/bold green]")
+                t.add_row(Text(str(h["host"])), Text(str(h["ip"])), tag)
+            console.print(t)
+            if len(result.subdomain_hits) > cap:
+                info(f"{len(result.subdomain_hits) - cap} more — "
+                     "use --output json")
+
+        if origins:
+            best = max(origins, key=lambda r: int(r["confidence"]))
+            summary = Text()
+            summary.append(f"{len(origins)} potential origin candidate(s) "
+                           "found.\n", style="bold green")
+            summary.append("Best candidate: ", style="bold")
+            summary.append(str(best["ip"]), style="bold green")
+            summary.append(f"  ({best['confidence']}% "
+                           f"{_confidence_label(int(best['confidence']))}, "
+                           f"sources: {best.get('sources', '-')})\n")
+            summary.append("Validate only within your written authorization; "
+                           "shared hosting and stale DNS can mislead.",
+                           style="dim")
+            border = "green"
+        else:
+            summary = Text("No origin candidates found. The target may be "
+                           "fully behind Cloudflare, or passive sources "
+                           "have no history yet.", style="yellow")
+            border = "yellow"
+        console.print(Panel(summary, title="[bold]Summary[/bold]",
+                            border_style=border, expand=False))
         console.print()
-        cap = MAX_SUBDOMAIN_DISPLAY
-        shown = result.subdomain_hits[:cap]
-        t = Table(title=f"Resolved Subdomains ({len(shown)}/{len(result.subdomain_hits)})",
-                  header_style="bold blue")
-        t.add_column("Host", style="cyan")
-        t.add_column("IP", style="white")
-        t.add_column("CF?", justify="center")
-        for h in shown:
-            tag = "[red]CF[/red]" if h["behind_cloudflare"] else "[green]Origin?[/green]"
-            t.add_row(escape(h["host"]), h["ip"], tag)
-        console.print(t)
-        if len(result.subdomain_hits) > cap:
-            info(f"{len(result.subdomain_hits) - cap} more — use --output json")
 
     if out_file:
         lines = [f"FlareTracer v{VERSION} — {result.target}", "=" * 60,
@@ -972,7 +1130,8 @@ def render(result: ScanResult, fmt: str, out_file: Optional[str]) -> None:
                  f"Behind CF   : {result.is_cf}", "",
                  "# Potential Origin IPs"]
         for e in origins:
-            lines.append(f"  {e['ip']:18s} ASN:{e['asn']:12s} CF:{e['cf']:8s} Conf:{e['confidence']}%")
+            lines.append(f"  {e['ip']:18s} ASN:{e['asn']:12s} "
+                         f"CF:{e['cf']:8s} Conf:{e['confidence']}%")
         lines += ["", "# Subdomain Hits"]
         for h in result.subdomain_hits:
             tag = "CF" if h["behind_cloudflare"] else "ORIGIN?"
@@ -1050,21 +1209,26 @@ def load_wordlist(path: Optional[str]) -> List[str]:
 
 
 def main() -> None:
-    global _DEBUG, _QUIET
+    global _DEBUG, _QUIET, _RICH_OUTPUT
     args = build_parser().parse_args()
 
     _DEBUG = args.debug
-    _QUIET = args.quiet
-    if args.no_color or not sys.stdout.isatty():
-        globals()["console"] = Console(no_color=True, highlight=False)
+    machine = args.output == "json"
+    _QUIET = args.quiet or machine
+    no_color = args.no_color or bool(os.environ.get("NO_COLOR"))
+    _RICH_OUTPUT = sys.stdout.isatty()
+    globals()["console"] = Console(no_color=no_color, highlight=False)
+    # Logs never pollute machine/plain stdout.
+    globals()["log_console"] = (
+        Console(stderr=True, no_color=no_color, highlight=False)
+        if (machine or not _RICH_OUTPUT) else console)
     signal.signal(signal.SIGINT, _sigint)
 
-    if not _QUIET:
-        console.print(f"[bold red]{escape(BANNER)}[/bold red]")
-        console.print(DISCLAIMER)
-        if not args.confirm_scope:
-            error("--confirm-scope is required")
-            sys.exit(2)
+    if not _QUIET and _RICH_OUTPUT:
+        print_banner()
+    if not args.confirm_scope:
+        error("--confirm-scope is required")
+        sys.exit(2)
 
     if args.no_verify_ssl:
         set_ssl_verify(False)
