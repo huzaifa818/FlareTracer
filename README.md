@@ -21,6 +21,8 @@
 
 ---
 
+> **FlareTracer v2 preview:** This development branch includes the new evidence-based CLI. See [README_V2.md](README_V2.md) for Windows/Linux installation and usage. Run it with `python flaretracer_v2.py -t example.com --confirm-scope`. The original v3 CLI remains available as `flaretracer.py`.
+
 ## 🌟 Why FlareTracer?
 
 Most tools out there are aggressive, break easily, and get your IP banned. **FlareTracer** was built with a "Passive-First" approach to keep you undetected while finding the truth.
