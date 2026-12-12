@@ -105,9 +105,12 @@ def enforce_scope(target: str, allowed: list[str]) -> None:
 def resolve_records(hostname: str) -> list[dict[str, str]]:
     """Return all globally-routable A and AAAA answers using the local resolver."""
     records: list[dict[str, str]] = []
-    resolver = dns.resolver.Resolver(configure=True)
-    resolver.timeout = 3.0
-    resolver.lifetime = 5.0
+    try:
+        resolver = dns.resolver.Resolver(configure=True)
+        resolver.timeout = 3.0
+        resolver.lifetime = 5.0
+    except (dns.exception.DNSException, OSError):
+        return records
     for qtype in ("A", "AAAA"):
         try:
             answer = resolver.resolve(hostname, qtype, raise_on_no_answer=False)
