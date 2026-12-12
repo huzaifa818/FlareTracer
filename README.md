@@ -64,6 +64,8 @@ FlareTracer helps identify the **real origin IP** behind a Cloudflare-protected 
 ```bash
 git clone https://github.com/huzaifa818/FlareTracer.git
 cd FlareTracer
+python3 -m venv venv
+source venv/bin/activate
 pip install -r requirements.txt
 ```
 
