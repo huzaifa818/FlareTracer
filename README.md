@@ -23,13 +23,13 @@
 
 ## 🌟 Why FlareTracer?
 
-Most tools out there are aggressive, break easily, and get your IP banned. **FlareTracer** was built with a "Passive-First" approach to keep you undetected while finding the truth.
+Most tools out there are aggressive and noisy. **FlareTracer** was built with a "Passive-First" approach: it checks public sources first to reduce direct contact with the target. It does not make you undetected — DNS queries and API requests can still be logged.
 
 - 🚀 **Passive-First Recon:** Queries Certificate Transparency & Passive DNS before sending a single packet to the target.
 - 🧠 **Smart Filtering:** Automatically identifies and filters Cloudflare IPs using live CF CIDR ranges + ASN lookup.
-- 🕵️ **Tor Integration:** Native support for SOCKS5 routing to keep your recon anonymous.
+- 🕵️ **Tor Integration:** Optional SOCKS5 routing for API/HTTP requests only. DNS resolution does **not** go through Tor — it uses public resolvers (1.1.1.1, 8.8.8.8, 9.9.9.9) directly, so `--tor` does not make a scan anonymous.
 - 🎯 **High Accuracy:** Confidence scoring system to tell you exactly which IP is the real origin.
-- ⚡ **Blazing Fast:** Multi-threaded DNS resolution with smart rate-limiting (never gets you blocked).
+- ⚡ **Blazing Fast:** Multi-threaded DNS resolution with rate-limiting to reduce the chance of being blocked. No tool can guarantee you will never be blocked.
 - 🐳 **Docker Ready:** Spin it up anywhere in seconds.
 
 ## ✨ Features
@@ -73,7 +73,7 @@ FlareTracer helps identify the **real origin IP** behind a Cloudflare-protected 
 - ✅ DNS subdomain bruteforce
 - ✅ Cloudflare IP range detection
 - ✅ ASN enrichment
-- ✅ Tor routing support
+- ✅ Tor routing for API/HTTP requests (DNS queries do not go through Tor)
 - ✅ JSON / text output
 
 **It does NOT exploit or attack.** It only queries public sources and resolves DNS.
@@ -201,7 +201,7 @@ usage: flaretracer [-h] -t TARGET --confirm-scope [--passive-only]
 | `--censys-token TOKEN` | Censys PAT (env: `CENSYS_TOKEN`) |
 | `--shodan-key KEY` | Shodan API key (env: `SHODAN_KEY`) |
 | `--securitytrails-key KEY` | SecurityTrails key (env: `SECURITYTRAILS_KEY`) |
-| `--tor` | Route through Tor SOCKS5 (127.0.0.1:9050) |
+| `--tor` | Route API/HTTP requests through Tor SOCKS5 (127.0.0.1:9050). DNS queries do not go through Tor |
 | `--no-verify-ssl` | Disable SSL verification |
 | `--update-ranges` | Force re-download Cloudflare IP ranges |
 | `--debug` | Verbose debug output |
