@@ -242,3 +242,46 @@ def test_render_many_subdomain_hits_no_shadowing(capsys, monkeypatch, tmp_path):
     assert "Results saved" in out
     assert "─" in out  # green separator line after steps
     assert out_file.exists()
+
+
+def test_section_heading_centered_green_both_sides(capsys, monkeypatch):
+    """Phase heading: green line both sides, title centred in middle."""
+    from rich.console import Console
+    monkeypatch.setattr(ft, "_RICH_OUTPUT", True)
+    monkeypatch.setattr(ft, "_QUIET", False)
+    c = Console(width=80, force_terminal=False, no_color=True, highlight=False)
+    monkeypatch.setattr(ft, "log_console", c)
+    ft.section("Phase 1: Target Init")
+    out = capsys.readouterr().out.strip()
+    assert "Phase 1: Target Init" in out
+    left, _, right = out.partition("Phase 1: Target Init")
+    assert "─" in left and "─" in right  # green line on both sides
+
+
+def test_evidence_score_single_passive_source_not_inflated():
+    score, _ = ft.evidence_score("no", {"viewdns"}, "AS12345 EXAMPLE")
+    assert score == 45  # was flat 90 before evidence scoring
+
+
+def test_evidence_score_multi_source_live_dns_ranks_higher():
+    weak, _ = ft.evidence_score("no", {"viewdns"}, "AS12345 EXAMPLE")
+    strong, why = ft.evidence_score(
+        "no", {"viewdns", "otx", "dns"}, "AS12345 EXAMPLE")
+    assert strong == 84
+    assert strong > weak
+    assert "agreeing sources" in why
+
+
+def test_evidence_score_likely_cf_and_edge():
+    likely, _ = ft.evidence_score("likely", {"otx"}, "AS13335 CLOUDFLARENET")
+    edge, _ = ft.evidence_score("yes", set(), "AS13335 CLOUDFLARENET")
+    assert likely == 35
+    assert edge == 95
+
+
+def test_evidence_score_targetdns_and_cap():
+    score, _ = ft.evidence_score("no", {"targetdns"}, "AS12345 EXAMPLE")
+    assert score == 95
+    capped, _ = ft.evidence_score(
+        "no", {"a", "b", "c", "d", "e", "dns"}, "AS12345 EXAMPLE")
+    assert capped <= 95

@@ -3,7 +3,7 @@
 FlareTracer — Cloudflare origin IP discovery (authorized scope only)
 
 Author: huzaifa818
-Version: 3.2.1
+Version: 3.3.0
 License: MIT
 Repository: https://github.com/huzaifa818/FlareTracer
 
@@ -79,7 +79,7 @@ from urllib3.util.retry import Retry
 # CONFIG
 # ═══════════════════════════════════════════════════════════════════════════
 
-VERSION = "3.2.2"
+VERSION = "3.3.0"
 CF_ASN = "AS13335"
 DEFAULT_THREADS = 10
 HTTP_TIMEOUT = 20
@@ -486,6 +486,26 @@ def _resolver() -> dns.resolver.Resolver:
     return r
 
 
+def _resolve_doh(hostname: str) -> Optional[str]:
+    """DNS-over-HTTPS fallback for networks that block direct UDP DNS
+    to public resolvers (corporate proxies, restricted VMs)."""
+    for url in ("https://dns.google/resolve",
+                "https://cloudflare-dns.com/dns-query"):
+        try:
+            r = http_get(url, params={"name": hostname, "type": "A"},
+                         headers={"Accept": "application/dns-json"},
+                         timeout=8)
+            if r.status_code != 200:
+                continue
+            for ans in r.json().get("Answer", []):
+                if ans.get("type") == 1 and valid_ipv4(str(ans.get("data", ""))):
+                    return str(ans["data"])
+            return None
+        except Exception as exc:
+            debug_exc(exc, f"doh {hostname}")
+    return None
+
+
 def resolve_host(hostname: str, retries: int = 1) -> Optional[str]:
     hostname = hostname.strip()
     if not hostname:
@@ -495,13 +515,14 @@ def resolve_host(hostname: str, retries: int = 1) -> Optional[str]:
             for rdata in _resolver().resolve(hostname, "A"):
                 return str(rdata)
             return None
-        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer,
-                dns.resolver.NoNameservers):
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
             return None
-        except (dns.resolver.Timeout, dns.exception.DNSException):
+        except (dns.resolver.NoNameservers, dns.resolver.Timeout,
+                dns.exception.DNSException):
             if attempt < retries:
                 time.sleep(0.3)
-    return None
+    # Direct UDP DNS unreachable: fall back to DNS-over-HTTPS.
+    return _resolve_doh(hostname)
 
 
 def resolve_bulk(hosts: List[str], max_workers: int = DEFAULT_THREADS) -> Dict[str, Optional[str]]:
@@ -818,20 +839,59 @@ def asn_lookup(ip: str) -> str:
     return "UNKNOWN"
 
 
-def enrich_ips(ips: List[str], cidrs: List[str]) -> List[Dict[str, str]]:
+def evidence_score(cf_status: str, sources: Set[str], asn: str) -> Tuple[int, str]:
+    """Transparent evidence score (0-95), NOT a calibrated probability.
+
+    Base reflects classification only; agreeing independent sources and
+    live DNS resolution raise the score, so a single stale passive-DNS
+    record no longer outranks a multi-source live candidate.
+    """
+    src = {x for x in sources if x}
+    if cf_status == "yes":
+        return 95, "inside Cloudflare ranges"
+    if "targetdns" in src:
+        return 95, "target itself resolves to this address"
+    reasons: List[str] = []
+    if cf_status == "likely":
+        score = 30
+        reasons.append("ASN is Cloudflare but address outside published ranges")
+    else:
+        score = 40
+        reasons.append("outside Cloudflare ranges")
+    extra = max(0, len(src) - 1)
+    if extra:
+        add = min(36, 12 * extra)
+        score += add
+        reasons.append(f"{len(src)} agreeing sources (+{add})")
+    if "dns" in src:
+        score += 15
+        reasons.append("hostname currently resolves here (+15)")
+    if asn and asn != "UNKNOWN":
+        score += 5
+        reasons.append("ASN identified (+5)")
+    return max(5, min(95, score)), "; ".join(reasons)
+
+
+def enrich_ips(ips: List[str], cidrs: List[str],
+               ip_sources: Optional[Dict[str, Set[str]]] = None
+               ) -> List[Dict[str, str]]:
+    ip_sources = ip_sources or {}
     out: List[Dict[str, str]] = []
     non_cf: List[str] = []
     for ip in dict.fromkeys(ips):
         if is_cf_ip(ip, cidrs):
-            out.append({"ip": ip, "asn": CF_ASN, "cf": "yes", "confidence": "95"})
+            score, why = evidence_score("yes", ip_sources.get(ip, set()), CF_ASN)
+            out.append({"ip": ip, "asn": CF_ASN, "cf": "yes",
+                        "confidence": str(score), "evidence": why})
         else:
             non_cf.append(ip)
 
     def _one(ip: str) -> Dict[str, str]:
         a = asn_lookup(ip)
-        if CF_ASN.lower() in a.lower():
-            return {"ip": ip, "asn": a, "cf": "likely", "confidence": "70"}
-        return {"ip": ip, "asn": a, "cf": "no", "confidence": "90"}
+        status = "likely" if CF_ASN.lower() in a.lower() else "no"
+        score, why = evidence_score(status, ip_sources.get(ip, set()), a)
+        return {"ip": ip, "asn": a, "cf": status,
+                "confidence": str(score), "evidence": why}
 
     if non_cf:
         with cf.ThreadPoolExecutor(max_workers=5) as ex:
@@ -890,8 +950,11 @@ def phase_init(target: str, cidrs: List[str]) -> ScanResult:
         warn("NOT behind Cloudflare — the resolved IP itself is the origin")
         result.candidate_ips.add(ip)
         result.ip_sources.setdefault(ip, set()).add("targetdns")
+        asn = asn_lookup(ip)
+        score, why = evidence_score("no", {"targetdns"}, asn)
         result.enriched.append({
-            "ip": ip, "asn": asn_lookup(ip), "cf": "no", "confidence": "100",
+            "ip": ip, "asn": asn, "cf": "no",
+            "confidence": str(score), "evidence": why,
         })
     return result
 
@@ -950,7 +1013,7 @@ def phase_enrich(result: ScanResult, cidrs: List[str]) -> None:
         warn("No candidate IPs to enrich")
         return
     info(f"Enriching {len(result.candidate_ips)} IPs")
-    enriched = enrich_ips(list(result.candidate_ips), cidrs)
+    enriched = enrich_ips(list(result.candidate_ips), cidrs, result.ip_sources)
     seen = {e["ip"] for e in enriched}
     for e in result.enriched:
         if e["ip"] not in seen:
