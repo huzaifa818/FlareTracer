@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use FlareTracer in your research, please cite it using the metadata below."
+title: "FlareTracer: Passive-First Cloudflare Origin IP Discovery for Authorized Security Testing"
+abstract: "FlareTracer is a passive-first tool for discovering candidate origin IP addresses behind Cloudflare, intended for authorized security testing, bug bounty programs where origin discovery is in scope, and OSINT research. It queries Certificate Transparency logs and passive DNS sources first to reduce direct contact with the target, filters known Cloudflare address ranges, and scores candidate IPs by evidence strength. Candidate IPs are not confirmed origins; results require manual verification within an authorized scope. Optional Tor SOCKS5 routing covers API and HTTP requests only; DNS resolution does not go through Tor."
+type: software
+authors:
+  - family-names: "Khan"
+    given-names: "Muhammad Huzaifa"
+    affiliation: "CodexFuse"
+version: "3.2.2"
+date-released: "2026-12-14"
+repository-code: "https://github.com/huzaifa818/FlareTracer"
+license: MIT
+keywords:
+  - cloudflare
+  - origin-ip-discovery
+  - passive-dns
+  - certificate-transparency
+  - osint
+  - bug-bounty
+  - penetration-testing
+  - recon
+  - cybersecurity
