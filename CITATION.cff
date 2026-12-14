@@ -8,6 +8,7 @@ authors:
     given-names: "Muhammad Huzaifa"
     affiliation: "CodexFuse"
 version: "3.2.2"
+doi: "10.5281/zenodo.25186334"
 date-released: "2026-12-14"
 repository-code: "https://github.com/huzaifa818/FlareTracer"
 license: MIT

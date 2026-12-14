@@ -5,6 +5,7 @@
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-3.0.0-green.svg)](https://github.com/huzaifa818/FlareTracer/releases)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25186334.svg)](https://doi.org/10.5281/zenodo.25186334)
 
 <div align="center">
   <pre style="color: #58a6ff; font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 14px; line-height: 1.2; background: transparent; text-align: left; display: inline-block;">
@@ -266,6 +267,26 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 - Follow PEP 8
 - Never add attack/exploitation features
 - One feature per PR
+
+---
+
+## 📚 Citation
+
+If you use FlareTracer in your research, please cite it:
+
+> Khan, Muhammad Huzaifa. *FlareTracer: Passive-First Cloudflare Origin IP Discovery for Authorized Security Testing* (Version 3.2.2). Zenodo. https://doi.org/10.5281/zenodo.25186334
+
+```bibtex
+@software{khan_flaretracer_2026,
+  author    = {Khan, Muhammad Huzaifa},
+  title     = {FlareTracer: Passive-First Cloudflare Origin IP Discovery for Authorized Security Testing},
+  version   = {3.2.2},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25186334},
+  url       = {https://doi.org/10.5281/zenodo.25186334}
+}
+```
 
 ---
 
