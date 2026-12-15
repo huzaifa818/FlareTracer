@@ -660,3 +660,40 @@ def test_paas_cloudflare_cooccur_and_asn_override():
         "does_verdict": "CANDIDATE", "does_reasons": ["x"]})
     assert c["paas_provider"] == "Render" and c["edge_type"] == "PAAS_EDGE"
     assert c["does_probability"] == 0.5 and c["does_verdict"] == "CANDIDATE"
+
+def test_wormgpt_e2e_header_only_paas_asn_unknown(monkeypatch):
+    # e2e: Render IP behind Cloudflare, ASN lookup FAILED (UNKNOWN),
+    # header-only PaaS evidence must retain it as PAAS_EDGE potential,
+    # never CDN_EDGE. candidate=True wiring exercised via active_verify.
+    monkeypatch.setattr(ft, "https_get_sni", lambda ip, host, path="/", timeout=6.0:
+        (200, {"server": "cloudflare", "cf-ray": "x", "rndr-id": "y",
+               "x-render-origin-server": "z"}, b"<html>worm</html>", None))
+    monkeypatch.setattr(ft, "_get_cert_der", lambda *a, **k: None)
+    v = ft.active_verify_ip("216.24.57.1", "wormgpt.co", "", {}, None, {},
+        False, None, {"html": .4, "ssl": .3, "header": .1, "favicon": .2,
+        "confirm": 85, "potential": 50}, {"216.24.57.1"}, True, ["dns"])
+    assert not v["cdn_edge"] and v["paas_provider"] == "Render"
+    assert v["edge_type"] == "PAAS_EDGE"
+    # serverless explicit marker still wins over PaaS headers
+    is_cdn, name = ft.fingerprint_cdn_from_headers(
+        {"rndr-id": "y", "x-deployment-id": "d", "cf-ray": "x"}, candidate=True)
+    assert not is_cdn and "Render" in name  # generic deployment id != serverless
+    is_cdn, name = ft.fingerprint_cdn_from_headers(
+        {"server": "lovable", "rndr-id": "y", "cf-ray": "x"}, candidate=True)
+    assert is_cdn and "Serverless" in name
+
+def test_json_report_paas_fields():
+    rep = ft.ScanReport(target="wormgpt.co", generated_at="2026-12-15T00:00:00+00:00",
+        target_ips=["216.24.57.1"], behind_cdn=True, cdn_type="Cloudflare",
+        candidates=[{"ip": "216.24.57.1", "paas_provider": "Render",
+            "edge_type": "PAAS_EDGE", "asn_unknown": True,
+            "classification": "PAAS_EDGE", "does_probability": 0.5,
+            "does_verdict": "CANDIDATE", "does_reasons": ["paas_header_echo:+0.80"]}],
+        potential_origins=[{"ip": "216.24.57.1", "edge_type": "PAAS_EDGE"}],
+        verified_origins=[], waf_notes="", favicon={}, js_endpoints=[],
+        neighbor_ips=[], source_status={}, resolved_subdomains=[], new_origins_alert=[])
+    data = json.loads(json.dumps(ft.report_to_dict(rep)))
+    c = data["candidates"][0]
+    assert c["paas_provider"] == "Render" and c["edge_type"] == "PAAS_EDGE"
+    assert c["asn_unknown"] is True and c["does_verdict"] == "CANDIDATE"
+    assert data["potential_origins"][0]["edge_type"] == "PAAS_EDGE"

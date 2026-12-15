@@ -667,6 +667,8 @@ def fingerprint_cdn_from_headers(headers: Dict[str, str], candidate: bool = Fals
     # behind Cloudflare is the origin (PAAS_EDGE); serving directly it is
     # PAAS_ORIGIN. Only the CDN's own address space/headers make CDN_EDGE.
     paas_hdr = fingerprint_paas_from_headers(h)
+    if "lovable" in hdr_blob:
+        return True, "Cloudflare Serverless (Lovable)"
     if paas_hdr and "cf-ray" not in h and "cloudflare" not in srv:
         return False, f"{paas_hdr} (PaaS)"
     if paas_hdr and candidate:
@@ -675,9 +677,7 @@ def fingerprint_cdn_from_headers(headers: Dict[str, str], candidate: bool = Fals
         # Cloudflare (PAAS_EDGE), not a Cloudflare edge. ASN/range checks
         # already filtered true AS13335 edges before verification.
         return False, f"{paas_hdr} (PaaS behind Cloudflare)"
-    if "lovable" in hdr_blob:
-        return True, "Cloudflare Serverless (Lovable)"
-    if "x-deployment-id" in h and ("cf-ray" in h or "cloudflare" in srv):
+    if "x-deployment-id" in h and not paas_hdr and ("cf-ray" in h or "cloudflare" in srv):
         return True, "Cloudflare Serverless (Workers/Pages)"
     if "cf-ray" in h or "cloudflare" in srv or "__cf_bm" in cookie:
         return True, "Cloudflare"
@@ -1885,7 +1885,10 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
             "diagnostics": diagnostics,
             "curl_cmd": _format_curl_cmd(try_host, ip), "matched_host": try_host,
             "paas_provider": fingerprint_paas_from_headers(resp_headers),
-            "edge_type": ("PAAS_EDGE" if fingerprint_paas_from_headers(resp_headers) else ""),
+            "edge_type": (("PAAS_EDGE" if cdn_detected else
+                           "PAAS_ORIGIN" if ip in target_ips else "PAAS_CANDIDATE")
+                          if fingerprint_paas_from_headers(resp_headers) else ""),
+            "cdn_name": cdn_name,
         }
         if best_result is None or cand["score"] > best_result["score"]:
             best_result = cand
@@ -2222,7 +2225,8 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             is_cdn = True
             cdn_name = asn_cdn
             cdn_evidence = cdn_evidence or "cloudflare_asn"
-        paas_provider = fingerprint_asn_paas(asn) if asn != "skipped" else ""
+        asn_unknown = asn in ("skipped", "UNKNOWN", "")
+        paas_provider = fingerprint_asn_paas(asn) if not asn_unknown else ""
         edge_type = ""
         if paas_provider and not cf_range:
             # Classification by ASN/prefix ownership, not baseline headers:
@@ -2254,6 +2258,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             "verification_status": "CDN_FILTERED" if is_cdn else (edge_type or "DISCOVERED"),
             "rejection_reason": (f"Filtered before verification: {cdn_evidence} ({cdn_name})" if is_cdn else ""),
             "diagnostics": [],
+            "asn_unknown": asn_unknown,
             "score": 0.0,
             "sources": sorted(source_ips.get(ip, set())),
             "dns_hosts": sorted({r["host"] for r in dns_records if r["ip"] == ip}),
@@ -2275,14 +2280,26 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
     neighbor_results: List[Dict[str, Any]] = []
 
     if active:
-        non_cdn = [c for c in candidates if not c["is_cdn"]]
+        # ASN lookup failure fallback: a target IP filtered only as
+        # target_behind_cdn may be a header-only PaaS origin (wormgpt.co
+        # when ASN lookup fails); probe it, header evidence decides.
+        non_cdn = [c for c in candidates if not c["is_cdn"] or
+                   (c.get("asn_unknown") and c.get("cdn_evidence") == "target_behind_cdn")]
         info(f"Active verification on {len(non_cdn)} non-CDN IPs (profile={args.profile})...")
 
         def _verify(c: Dict[str, Any]):
             v = active_verify_ip(c["ip"], target, baseline_html, baseline_headers,
                                  baseline_der, favicon, args.ports, c.get("dns_hosts"),
                                  profile, set(target_ips), cdn_detected, c.get("sources"))
+            keep = {k: c.get(k) for k in ("paas_provider", "edge_type", "provider", "asn", "asn_unknown", "cdn_evidence", "sources", "dns_hosts")}
             c.update(v)
+            for k, val in keep.items():
+                if not c.get(k) and val:
+                    c[k] = val
+            if c.get("paas_provider") and not v.get("cdn_edge"):
+                c["is_cdn"] = False
+                if not c.get("edge_type"):
+                    c["edge_type"] = "PAAS_EDGE" if cdn_detected else "PAAS_CANDIDATE"
             # BUG FIX: Sync is_cdn if active verification detected CDN headers
             if v.get("cdn_edge"):
                 c["is_cdn"] = True
@@ -2486,6 +2503,7 @@ def normalize_candidate(raw: Any) -> Optional[Dict[str, Any]]:
         "does_verdict": str(raw.get("does_verdict") or ""),
         "does_reasons": _as_str_list(raw.get("does_reasons")),
         "cdn_evidence": str(raw.get("cdn_evidence") or ""),
+        "asn_unknown": bool(raw.get("asn_unknown")),
         "verification_status": str(raw.get("verification_status") or ""),
         "rejection_reason": str(raw.get("rejection_reason") or ""),
         "diagnostics": [d for d in (raw.get("diagnostics") or []) if isinstance(d, dict)][:10] if isinstance(raw.get("diagnostics"), list) else [],
