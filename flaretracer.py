@@ -749,7 +749,7 @@ def _dedupe_label(*parts: str) -> str:
             if item and item.lower() not in [x.lower() for x in seen]: seen.append(item)
     return " | ".join(seen)
 
-_SOURCE_WEIGHTS={"target_dns":1.8,"dns":1.6,"SPF_MX":1.3,"ViewDNS":1.1,"crt.sh":0.9,"CertSpotter":0.9,"URLScan":0.8,"WaybackCDX":0.6,"JSRecon":0.7,"AlienVault":0.6,"AnubisDB":0.5,"RapidDNS":0.5,"HackerTarget":0.5,"SubdomainCenter":0.5,"Censys":1.1,"Shodan":0.9,"ShodanFavicon":1.2,"SecurityTrails":1.1,"SecurityTrailsHistory":1.2,"DNSDumpster":0.8}
+_SOURCE_WEIGHTS={"target_dns":1.8,"dns":1.6,"SPF_MX":1.3,"ViewDNS":1.1,"crt.sh":0.9,"CertSpotter":0.9,"URLScan":0.8,"WaybackCDX":0.6,"JSRecon":0.7,"AlienVault":0.6,"AnubisDB":0.5,"RapidDNS":0.5,"HackerTarget":0.5,"SubdomainCenter":0.5,"Censys":1.1,"Shodan":0.9,"ShodanFavicon":1.2,"SecurityTrails":1.1,"SecurityTrailsHistory":1.2,"DNSDumpster":0.8,"URLScanFavicon":1.0,"ThreatMiner":0.7,"CommonCrawl":0.6}
 # DOES: Differential Origin Echo Scoring. Hand-weighted log-odds model
 # (weights are expert-set, NOT fitted/calibrated on a ground-truth set;
 # does_probability is a model score, not an empirical probability):
@@ -760,7 +760,7 @@ _SOURCE_WEIGHTS={"target_dns":1.8,"dns":1.6,"SPF_MX":1.3,"ViewDNS":1.1,"crt.sh":
 # subtracts. CONFIRMED needs agreement across independent clusters.
 _DOES_WEIGHTS={"tls_san_exact":3.2,"validator_echo":2.4,"error_echo":1.8,
  "header_echo":1.2,"protocol_echo":1.0,"timing_echo":0.9,"favicon_echo":1.6,
- "html_echo":1.8,"paas_header_echo":0.8,"bare_ip_divergence":0.5,"passive_dns":0.8,"ct_hostname":0.5,
+ "html_echo":1.8,"paas_header_echo":0.8,"internetdb_hostname":1.4,"bare_ip_divergence":0.5,"passive_dns":0.8,"ct_hostname":0.5,
  "cdn_asn":-4.0,"serverless":-5.0,"unreachable":-0.4,"tls_mismatch":-2.5,
  "content_mismatch":-2.0,"stale_dns":-1.0,"shared_hosting":-1.2}
 _DOES_CLUSTERS={"tls_san_exact":"network","tls_mismatch":"network",
@@ -1368,17 +1368,86 @@ def src_viewdns(domain: str) -> List[str]:
     return []
 
 
-def src_urlscan(domain: str) -> List[str]:
+def _urlscan_results(query: str) -> List[Dict[str, Any]]:
+    r = http_get("https://urlscan.io/api/v1/search/",
+                 params={"q": query, "size": 100}, timeout=20)
+    if r.status_code != 200:
+        return []
+    payload = r.json()
+    results = payload.get("results") or [] if isinstance(payload, dict) else []
+    return [res for res in results if isinstance(res, dict)]
+
+def src_urlscan(domain: str) -> Tuple[List[str], List[str]]:
+    """Free, no key. Also harvest page IPs urlscan saw, not just names:
+    a scan taken before the CDN was fronted (or of a direct subdomain)
+    can carry the origin address."""
     try:
-        r = http_get("https://urlscan.io/api/v1/search/",
-                     params={"q": f"domain:{domain}", "size": 100}, timeout=20)
-        if r.status_code == 200:
-            payload = r.json()
-            results = payload.get("results") or [] if isinstance(payload, dict) else []
-            names = [(res.get("page") or {}).get("domain", "") for res in results if isinstance(res, dict)]
-            return clean_names(names, domain)
+        results = _urlscan_results(f"domain:{domain}")
+        names = [(res.get("page") or {}).get("domain", "") for res in results]
+        ips = [(res.get("page") or {}).get("ip", "") for res in results]
+        return clean_names(names, domain), clean_ips(ips)
     except Exception as exc:
         debug_exc(exc, "urlscan")
+    return [], []
+
+def src_urlscan_favicon(sha256: str, domain: str) -> Tuple[List[str], List[str]]:
+    """Favicon pivot without a Shodan key (favup hint, free route):
+    urlscan indexes response-file hashes, so hash:<favicon sha256>
+    finds scans that served the same icon; their page IPs/domains are
+    candidates. Only works if urlscan has scanned such a host."""
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", sha256 or ""):
+        return [], []
+    try:
+        results = _urlscan_results(f"hash:{sha256.lower()}")
+        names = [(res.get("page") or {}).get("domain", "") for res in results]
+        ips = [(res.get("page") or {}).get("ip", "") for res in results]
+        return clean_names(names, domain), clean_ips(ips)
+    except Exception as exc:
+        debug_exc(exc, "urlscan-favicon")
+    return [], []
+
+def src_threatminer(domain: str) -> Tuple[List[str], List[str]]:
+    """Free, no key: ThreatMiner passive DNS (rt=2) + subdomains (rt=5)."""
+    names: List[str] = []; ips: List[str] = []
+    for rt in (2, 5):
+        try:
+            r = http_get("https://api.threatminer.org/v2/domain.php",
+                         params={"q": domain, "rt": rt}, timeout=20)
+            if r.status_code != 200:
+                continue
+            payload = r.json()
+            rows = payload.get("results") or [] if isinstance(payload, dict) else []
+            for row in rows:
+                if isinstance(row, dict):
+                    ips.append(str(row.get("ip", "")))
+                    names.append(str(row.get("domain", "")))
+                elif isinstance(row, str):
+                    names.append(row)
+        except Exception as exc:
+            debug_exc(exc, "threatminer")
+    return clean_names(names, domain), clean_ips(ips)
+
+def src_commoncrawl(domain: str) -> List[str]:
+    """Free, no key: Common Crawl index hostnames (Wayback sibling)."""
+    try:
+        r = http_get("https://index.commoncrawl.org/CC-MAIN-2025-30-index",
+                     params={"url": f"*.{domain}", "output": "json", "limit": 1000},
+                     timeout=25)
+        if r.status_code != 200:
+            return []
+        pat = re.compile(r"([a-zA-Z0-9._-]+\." + re.escape(domain) + r")")
+        found = []
+        for line in (r.text or "").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            m = pat.search(str(row.get("url", ""))) if isinstance(row, dict) else None
+            if m:
+                found.append(m.group(1))
+        return clean_names(found, domain)
+    except Exception as exc:
+        debug_exc(exc, "commoncrawl")
     return []
 
 
@@ -2152,7 +2221,13 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         ("WaybackCDX", lambda: src_wayback(target)),
         ("SPF_MX", lambda: src_spf_mx(target)),
         ("SubdomainCenter", lambda: src_subdomaincenter(target)),
+        ("ThreatMiner", lambda: src_threatminer(target)),
+        ("CommonCrawl", lambda: src_commoncrawl(target)),
     ]
+    if favicon.get("sha256"):
+        # Free favicon pivot; runs with or without a Shodan key.
+        tasks.append(("URLScanFavicon",
+                      lambda: src_urlscan_favicon(favicon["sha256"], target)))
     if args.dnsdumpster_key:
         tasks.append(("DNSDumpster", lambda: src_dnsdumpster(target, args.dnsdumpster_key)))
     else:
@@ -2332,6 +2407,13 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         shodan_info: Dict[str, Any] = {}
         if args.shodan_internetdb and ipaddress.ip_address(ip).version == 4:
             shodan_info = src_shodan_internetdb(ip)
+        # Validation (CloudKill InternetDB hint): if Shodan's free
+        # InternetDB already associates this IP with the target hostname,
+        # that is independent passive evidence for the candidate.
+        idb_hosts = _as_str_list(shodan_info.get("hostnames")) if isinstance(shodan_info, dict) else []
+        idb_match = any(h.lower().rstrip(".") == target or
+                        h.lower().rstrip(".").endswith("." + target)
+                        for h in idb_hosts)
         return {
             "ip": ip,
             "version": ipaddress.ip_address(ip).version,
@@ -2353,8 +2435,8 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             "dns_hosts": sorted({r["host"] for r in dns_records if r["ip"] == ip}),
             "shodan_ports": [p for p in (shodan_info.get("ports") or [])
                              if isinstance(p, int)] if isinstance(shodan_info, dict) else [],
-            "shodan_hostnames": _as_str_list(
-                shodan_info.get("hostnames") if isinstance(shodan_info, dict) else []),
+            "shodan_hostnames": idb_hosts,
+            "internetdb_hostname_match": idb_match,
         }
 
     with cf.ThreadPoolExecutor(max_workers=8) as ex:
@@ -2459,7 +2541,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                     c["classification"] = c["edge_type"]
                     c["verification_status"] = c["edge_type"]
                     c["score"] = 100.0 if c["edge_type"]=="PAAS_ORIGIN" else passive_score(c.get("sources"))
-                    d=does_score([], c.get("sources"))
+                    d=does_score(["internetdb_hostname"] if c.get("internetdb_hostname_match") else [], c.get("sources"))
                     c["does_probability"]=d["probability"]; c["does_verdict"]=d["verdict"]; c["does_reasons"]=d["reasons"]
                 elif c["ip"] in target_ips and not cdn_detected:
                     c["classification"] = "DIRECT_TARGET_ORIGIN"
@@ -2467,7 +2549,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                 else:
                     c["classification"] = "potential_origin_candidate"
                     c["score"] = passive_score(c.get("sources"))
-                    d=does_score([], c.get("sources"))
+                    d=does_score(["internetdb_hostname"] if c.get("internetdb_hostname_match") else [], c.get("sources"))
                     c["does_probability"]=d["probability"]; c["does_verdict"]=d["verdict"]; c["does_reasons"]=d["reasons"]
                 _hosts = c.get("dns_hosts") or []
                 c["curl_cmd"] = _format_curl_cmd(_hosts[0] if _hosts else target, c["ip"])
@@ -2479,14 +2561,14 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                 # CDN edge, so retain as an unverified candidate for manual
                 # verification instead of silently filtering it. is_cdn is
                 # cleared because CDN ownership was never established.
-                c["is_cdn"] = False
+                c["is_cdn"] = False; c["cdn_name"] = ""; c["is_cf"] = False
                 c["classification"] = "potential_origin_candidate"
                 c["verification_status"] = "ASN_UNKNOWN_RETAINED"
                 c["rejection_reason"] = ("ASN lookup failed; retained on passive "
                     "evidence only, manual verification required (may still "
                     "be an unpublished CDN edge)")
                 c["score"] = passive_score(c.get("sources"))
-                d=does_score([], c.get("sources"))
+                d=does_score(["internetdb_hostname"] if c.get("internetdb_hostname_match") else [], c.get("sources"))
                 c["does_probability"]=d["probability"]; c["does_verdict"]=d["verdict"]; c["does_reasons"]=d["reasons"]
                 _hosts = c.get("dns_hosts") or []
                 c["curl_cmd"] = _format_curl_cmd(_hosts[0] if _hosts else target, c["ip"])
@@ -2603,6 +2685,7 @@ def normalize_candidate(raw: Any) -> Optional[Dict[str, Any]]:
         "open_ports": ports,
         "shodan_ports": shodan_ports,
         "shodan_hostnames": _as_str_list(raw.get("shodan_hostnames")),
+        "internetdb_hostname_match": bool(raw.get("internetdb_hostname_match")),
         "provider": str(raw.get("provider") or ""),
         "paas_provider": str(raw.get("paas_provider") or ""),
         "edge_type": str(raw.get("edge_type") or ""),

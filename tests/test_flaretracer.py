@@ -716,7 +716,8 @@ def test_passive_asn_failure_retention_and_offline_paas(monkeypatch):
     monkeypatch.setattr(ft, "get_favicon_hashes_from_url", lambda url: {})
     for name in ("src_crtsh","src_certspotter","src_anubisdb","src_rapiddns",
                  "src_hackertarget","src_alienvault","src_viewdns","src_urlscan",
-                 "src_wayback","src_spf_mx","src_subdomaincenter"):
+                 "src_wayback","src_spf_mx","src_subdomaincenter",
+                 "src_threatminer","src_commoncrawl"):
         monkeypatch.setattr(ft, name, lambda target: ([], []))
     monkeypatch.setattr(ft, "resolve_bulk", lambda names, workers=8: [
         {"host": "wormgpt.co", "ip": "216.24.57.1", "type": "A"},
@@ -776,3 +777,32 @@ def test_html_similarity_and_san_count():
     assert ft._html_similarity("alpha beta", "delta epsilon") < 50
     assert ft._cert_san_count({"san": "DNS:a.com, DNS:b.com"}) == 2
     assert ft.does_score(["bare_ip_divergence"], [])["probability"] > ft.does_score([], [])["probability"]
+
+
+def test_free_sources_urlscan_threatminer_commoncrawl(monkeypatch):
+    class Resp:
+        status_code = 200
+        text = '{"url": "https://api.example.com/x"}\nnot json\n'
+        def __init__(self, payload=None): self._p = payload
+        def json(self): return self._p
+    def fake_get(url, params=None, headers=None, timeout=0):
+        if "urlscan" in url:
+            return Resp({"results": [{"page": {"domain": "www.example.com",
+                                                "ip": "93.184.216.35"}}]})
+        if "threatminer" in url:
+            if params["rt"] == 2:
+                return Resp({"results": [{"ip": "93.184.216.36",
+                                           "domain": "example.com"}]})
+            return Resp({"results": ["mail.example.com"]})
+        return Resp()
+    monkeypatch.setattr(ft, "http_get", fake_get)
+    names, ips = ft.src_urlscan("example.com")
+    assert names == ["www.example.com"] and ips == ["93.184.216.35"]
+    names, ips = ft.src_urlscan_favicon("a" * 64, "example.com")
+    assert ips == ["93.184.216.35"]
+    assert ft.src_urlscan_favicon("bad", "example.com") == ([], [])
+    names, ips = ft.src_threatminer("example.com")
+    assert "mail.example.com" in names and ips == ["93.184.216.36"]
+    assert ft.src_commoncrawl("example.com") == ["api.example.com"]
+    assert ft.does_score(["internetdb_hostname"], [])["probability"] > \
+        ft.does_score([], [])["probability"]

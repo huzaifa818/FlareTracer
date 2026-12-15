@@ -292,7 +292,9 @@ python flaretracer.py -t example.com --confirm-scope --active --profile bugbount
 <details>
 <summary><b>Web archives and DNS records</b></summary>
 
-`URLScan`, `Wayback CDX`, `SPF/MX` records
+`URLScan` (names + page IPs, plus a free favicon-hash pivot via
+urlscan response-file hashes, no Shodan key needed), `Wayback CDX`,
+`CommonCrawl`, `ThreatMiner` passive DNS, `SPF/MX` records
 
 </details>
 
@@ -316,7 +318,9 @@ Ideas (not code) reviewed from CloudKill, unwaf, origindive, CF-Hero,
 CloudFlair, CloudFail, CloudRecon, hakoriginfinder and favup: favicon-hash
 discovery, historical-DNS A records, HTML similarity blended with token
 overlap, certificate SAN cardinality as a shared-hosting risk signal, and
-bare-IP vs Host-header divergence. ASN-range / neighbor sweeping and
+bare-IP vs Host-header divergence, free no-key sources
+(URLScan page IPs + favicon hash, ThreatMiner, CommonCrawl) and
+Shodan InternetDB hostname association as a validation echo. ASN-range / neighbor sweeping and
 proxy rotation are deliberately not included: they scan third-party
 address space and do not fit the confirmed-scope model. `CONFIRMED`
 remains a heuristic label, not proof; manual verification is required.
