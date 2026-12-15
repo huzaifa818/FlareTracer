@@ -507,3 +507,13 @@ def test_candidate_diagnostics_preserved():
         "verification_status": "TLS_FAILED", "rejection_reason": "no cert",
         "diagnostics": [{"host": "example.com", "ip_version": 6}]})
     assert c["verification_status"] == "TLS_FAILED" and c["diagnostics"][0]["ip_version"] == 6
+
+
+def test_cloudflare_asn_outside_ranges_is_cdn():
+    assert ft.fingerprint_asn_cdn("AS13335 LOVABLE-APP") == "Cloudflare"
+    assert ft.fingerprint_asn_cdn("AS133350 Example") == ""
+
+
+def test_passive_verify_command_format():
+    assert ft._format_curl_cmd("www.example.com", "2a07:8240::204") == \
+        "curl -sk --resolve www.example.com:443:[2a07:8240::204] https://www.example.com/"

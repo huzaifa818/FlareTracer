@@ -742,7 +742,7 @@ def passive_score(sources) -> float:
 
 def fingerprint_asn_cdn(asn: str) -> str:
     a = asn.lower()
-    if "13335" in a or "cloudflare" in a:
+    if re.search(r"(?<!\d)13335(?!\d)", a) or "cloudflare" in a:
         return "Cloudflare"
     if "16509" in a or "amazon" in a:
         return "AWS / CloudFront"
@@ -2114,6 +2114,12 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         is_cdn = cf_range
         cdn_name = "Cloudflare" if cf_range else ""
         cdn_evidence = "cloudflare_range" if cf_range else ""
+        if asn_cdn == "Cloudflare":
+            # AS13335 is Cloudflare itself, unlike a hosting provider ASN.
+            # Some Cloudflare addresses sit outside the published ranges.
+            is_cdn = True
+            cdn_name = "Cloudflare"
+            cdn_evidence = cdn_evidence or "cloudflare_asn"
         if ip in target_ips and cdn_detected:
             is_cdn = True
             cdn_name = cdn_type or "CDN"
@@ -2215,6 +2221,8 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                 else:
                     c["classification"] = "potential_origin_candidate"
                     c["score"] = passive_score(c.get("sources"))
+                _hosts = c.get("dns_hosts") or []
+                c["curl_cmd"] = _format_curl_cmd(_hosts[0] if _hosts else target, c["ip"])
                 potential_origins.append(c)
             else:
                 c["classification"] = f"CDN_EDGE ({c['cdn_name'] or 'CDN'})"
@@ -2748,7 +2756,7 @@ def render_cli(reports: List[ScanReport]) -> None:
                 t.add_row(str(c.get("ip", "")), str(c.get("asn", "")), f"{c.get('score', 0.0)}%", status_txt, hosts or "-")
             console.print(t)
 
-            if any("curl_cmd" in c for c in r.potential_origins):
+            if any(c.get("curl_cmd") for c in r.potential_origins):
                 console.print("\n[dim]Verify commands (run manually if authorized):[/dim]")
                 for c in r.potential_origins[:5]:
                     console.print(f"  [cyan]{escape(c.get('curl_cmd', ''))}[/cyan]")
