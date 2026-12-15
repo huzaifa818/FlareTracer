@@ -2909,99 +2909,196 @@ def fetch_latest_release(fetcher=None) -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def run_update(repo_dir: Optional[Path] = None, runner=subprocess.run,
-               fetcher=None, out=print) -> int:
-    """Update FlareTracer from huzaifa818/FlareTracer releases.
+def _fetch_main_archive(archive_fetcher=None) -> bytes:
+    """Download the current main-branch archive (mockable)."""
+    if archive_fetcher is not None:
+        return archive_fetcher()
+    request = urllib.request.Request(
+        f"{GITHUB_URL}/archive/refs/heads/main.zip",
+        headers={"User-Agent": f"FlareTracer/{VERSION}"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read()
 
-    Git clone: official remote + clean tree required, fast-forward only,
-    local changes are never overwritten, never downgrades.
-    Non-git copy: reports the latest release version + URL.
-    Reports the version before and after. Stdlib only.
+
+def _update_non_git(repo_dir: Path, before: str, archive_fetcher, out) -> int:
+    """Fully sync a ZIP/plain copy to the current main branch.
+
+    Every file in the main archive overwrites the local copy, even when
+    the version number is unchanged. Local files that differ are first
+    copied into a timestamped backup folder inside the tool folder, and
+    extra local files (reports, venv, configs) are left untouched.
+    """
+    import shutil
+    import zipfile
+    try:
+        data = _fetch_main_archive(archive_fetcher)
+        archive = zipfile.ZipFile(io.BytesIO(data))
+        members = [m for m in archive.infolist() if not m.is_dir()]
+    except Exception:
+        out("[!] Could not download the latest main branch from GitHub.")
+        out(f"    Check manually: {GITHUB_URL}")
+        return 1
+    # Archive paths look like FlareTracer-main/<path>; strip that prefix
+    # and reject anything that would escape the tool folder.
+    planned = []
+    for member in members:
+        parts = Path(member.filename).parts
+        if len(parts) < 2 or ".." in parts:
+            continue
+        rel = Path(*parts[1:])
+        if rel.parts and rel.parts[0] == ".git":
+            continue
+        planned.append((member, rel))
+    if not any(str(rel) == "flaretracer.py" for _, rel in planned):
+        out("[!] Downloaded archive did not contain flaretracer.py; nothing changed.")
+        return 1
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir = repo_dir / f".flaretracer-backup-{stamp}"
+    backed_up = 0
+    try:
+        for member, rel in planned:
+            content = archive.read(member)
+            target = repo_dir / rel
+            if target.is_file() and target.read_bytes() == content:
+                continue
+            if target.is_file():
+                saved = backup_dir / rel
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, saved)
+                backed_up += 1
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+    except OSError as exc:
+        out(f"[!] Update failed while writing files: {type(exc).__name__}")
+        if backed_up:
+            out(f"    Overwritten originals were backed up in {backup_dir.name}/")
+        return 1
+    after = _read_local_version(repo_dir)
+    out(f"[+] Fully updated to the latest main branch: v{before} -> v{after}"
+        + (" (same version, latest code applied)." if after == before else "."))
+    if backed_up:
+        out(f"    {backed_up} changed local file(s) backed up in {backup_dir.name}/")
+    out("    If requirements changed, run: pip install -r requirements.txt")
+    return 0
+
+
+def run_update(repo_dir: Optional[Path] = None, runner=subprocess.run,
+               fetcher=None, out=print, archive_fetcher=None) -> int:
+    """Fully update FlareTracer to the latest main branch.
+
+    Any change pushed to main is applied, even when the version number
+    is unchanged. In a git clone, local changes are first saved with
+    ``git stash --include-untracked`` and diverged local commits are
+    kept on a timestamped backup branch, then the clone is reset to
+    origin/main and verified commit-for-commit. Nothing local is
+    silently destroyed: the stash and backup branch stay available.
+    A ZIP/plain copy downloads the main archive and overwrites its
+    files, backing up differing originals first. Stdlib only.
     """
     repo_dir = Path(repo_dir) if repo_dir else Path(__file__).resolve().parent
     before = _read_local_version(repo_dir)
     out(f"FlareTracer v{before} - checking for updates...")
-    if (repo_dir / ".git").exists():
-        try:
-            remote = _git(repo_dir, "remote", "get-url", "origin", runner=runner)
-            status = _git(repo_dir, "status", "--porcelain", runner=runner)
-            head = _git(repo_dir, "rev-parse", "--short", "HEAD", runner=runner)
-        except (OSError, subprocess.SubprocessError) as exc:
-            out(f"[!] Could not run git: {type(exc).__name__}")
-            out(f"    Download the latest version from {GITHUB_URL}/releases")
-            return 1
-        remote_url = remote.stdout.strip().lower().removesuffix("/").removesuffix(".git")
-        expected = {f"https://github.com/{GITHUB_REPO.lower()}",
-                    f"git@github.com:{GITHUB_REPO.lower()}",
-                    f"ssh://git@github.com/{GITHUB_REPO.lower()}"}
-        if remote.returncode != 0 or remote_url not in expected:
-            out("[!] This git clone does not point at the official FlareTracer")
-            out(f"    repository ({GITHUB_URL}), so I will not pull into it.")
-            return 1
-        if status.returncode != 0:
-            out("[!] This folder looks like a git clone but git status failed.")
-            out(f"    Download the latest version from {GITHUB_URL}/releases")
-            return 1
-        if status.stdout.strip():
-            out("[!] You have local changes in this folder, so I will not update")
-            out("    automatically - your changes will not be overwritten.")
-            out("    Commit, stash or move them first, then run --update again,")
-            out(f"    or download a fresh copy from {GITHUB_URL}/releases")
-            return 1
-        out(f"[+] Clean git clone found (v{before}"
-            + (f", commit {head.stdout.strip()}" if head.returncode == 0 and head.stdout.strip() else "")
-            + "). Pulling the latest version (fast-forward only)...")
-        try:
-            pull = _git(repo_dir, "pull", "--ff-only", "origin", "main", runner=runner)
-        except (OSError, subprocess.SubprocessError) as exc:
-            out(f"[!] Update failed: {type(exc).__name__}. Your files were not changed.")
-            return 1
-        if pull.stdout.strip():
-            out(pull.stdout.strip())
-        if pull.returncode != 0:
-            out("[!] Update failed (fast-forward not possible). Your files were not changed.")
-            if pull.stderr.strip():
-                out("    " + _redact(pull.stderr.strip().splitlines()[-1]))
-            out(f"    You can also download manually from {GITHUB_URL}/releases")
-            return 1
-        after = _read_local_version(repo_dir)
-        if _parse_version(after) < _parse_version(before):
-            out(f"[!] Refusing to downgrade: v{before} -> v{after}.")
-            return 1
-        if after == before:
-            out(f"[+] Already up to date: v{before} (no downgrade, nothing changed).")
-        else:
-            out(f"[+] Updated: v{before} -> v{after}.")
-        out("    If requirements changed, run: pip install -r requirements.txt")
-        return 0
-    # Not a git clone (e.g. downloaded file/ZIP): report latest release.
+    if not (repo_dir / ".git").exists():
+        return _update_non_git(repo_dir, before, archive_fetcher, out)
     try:
-        latest = fetch_latest_release(fetcher)
-        tag = str(latest.get("tag_name") or latest.get("name") or "").strip()
-        latest_version = tag.lstrip("vV")
-        url = str(latest.get("html_url") or f"{GITHUB_URL}/releases")
-        if latest_version:
-            if _parse_version(latest_version) > _parse_version(before):
-                out(f"[+] Update available: v{before} -> v{latest_version}")
-            elif _parse_version(latest_version) == _parse_version(before):
-                out(f"[+] Already up to date: v{before} is the latest release.")
-            else:
-                out(f"[+] This copy (v{before}) is newer than the latest "
-                    f"release (v{latest_version}); not downgrading.")
-            out(f"    Latest release: {url}")
-        else:
-            out(f"[+] Latest releases: {GITHUB_URL}/releases")
-    except Exception:
-        out("[!] Could not reach GitHub to check the latest release.")
-        out(f"    Check manually: {GITHUB_URL}/releases")
-        out("    This copy was not installed with git, so it cannot auto-update.")
+        remote = _git(repo_dir, "remote", "get-url", "origin", runner=runner)
+    except (OSError, subprocess.SubprocessError) as exc:
+        out(f"[!] Could not run git: {type(exc).__name__}")
+        out(f"    Download the latest version from {GITHUB_URL}")
         return 1
-    out("    This copy was not installed with git, so it cannot auto-update.")
-    out(f"    Download the newest version from {GITHUB_URL}/releases")
-    out("    Tip: next time use 'git clone' and updates are one command:")
-    out("         python flaretracer.py --update")
+    remote_url = remote.stdout.strip().lower().removesuffix("/").removesuffix(".git")
+    expected = {f"https://github.com/{GITHUB_REPO.lower()}",
+                f"git@github.com:{GITHUB_REPO.lower()}",
+                f"ssh://git@github.com/{GITHUB_REPO.lower()}"}
+    if remote.returncode != 0 or remote_url not in expected:
+        out("[!] This git clone does not point at the official FlareTracer")
+        out(f"    repository ({GITHUB_URL}), so I will not pull into it.")
+        return 1
+    try:
+        fetch = _git(repo_dir, "fetch", "origin", "main", runner=runner)
+        if fetch.returncode != 0:
+            out("[!] Could not fetch the latest main branch. Nothing was changed.")
+            if fetch.stderr.strip():
+                out("    " + _redact(fetch.stderr.strip().splitlines()[-1]))
+            return 1
+        head = _git(repo_dir, "rev-parse", "HEAD", runner=runner)
+        remote_head = _git(repo_dir, "rev-parse", "origin/main", runner=runner)
+        status = _git(repo_dir, "status", "--porcelain", runner=runner)
+    except (OSError, subprocess.SubprocessError) as exc:
+        out(f"[!] Could not run git: {type(exc).__name__}. Nothing was changed.")
+        return 1
+    if head.returncode != 0 or remote_head.returncode != 0 or status.returncode != 0:
+        out("[!] This folder looks like a git clone but git could not read it.")
+        out(f"    Download the latest version from {GITHUB_URL}")
+        return 1
+    head_sha = head.stdout.strip()
+    remote_sha = remote_head.stdout.strip()
+    dirty = bool(status.stdout.strip())
+    if head_sha == remote_sha and not dirty:
+        out(f"[+] Already up to date: v{before} at latest main "
+            f"(commit {remote_sha[:7]}).")
+        return 0
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    stashed = False
+    backup_branch = ""
+    try:
+        if dirty:
+            stash = _git(repo_dir, "stash", "push", "--include-untracked",
+                         "-m", f"FlareTracer auto-backup before --update {stamp}",
+                         runner=runner)
+            if stash.returncode != 0:
+                out("[!] Could not back up your local changes, so nothing was changed.")
+                if stash.stderr.strip():
+                    out("    " + _redact(stash.stderr.strip().splitlines()[-1]))
+                return 1
+            stashed = True
+            out("[+] Your local changes were backed up in git stash "
+                "(restore later with: git stash pop).")
+        if head_sha != remote_sha:
+            ancestor = _git(repo_dir, "merge-base", "--is-ancestor",
+                            "HEAD", "origin/main", runner=runner)
+            if ancestor.returncode != 0:
+                backup_branch = f"flaretracer-backup-{stamp}"
+                branch = _git(repo_dir, "branch", backup_branch, "HEAD",
+                              runner=runner)
+                if branch.returncode != 0:
+                    out("[!] Could not save your local commits on a backup "
+                        "branch, so the update stopped.")
+                    if stashed:
+                        out("    Your local changes are safe in git stash "
+                            "(git stash pop restores them).")
+                    return 1
+                out(f"[+] Your local commits were saved on branch "
+                    f"{backup_branch}.")
+        reset = _git(repo_dir, "reset", "--hard", "origin/main", runner=runner)
+        if reset.returncode != 0:
+            out("[!] Update failed while syncing to origin/main.")
+            if reset.stderr.strip():
+                out("    " + _redact(reset.stderr.strip().splitlines()[-1]))
+            if stashed:
+                out("    Your local changes are safe in git stash "
+                    "(git stash pop restores them).")
+            return 1
+        verify = _git(repo_dir, "rev-parse", "HEAD", runner=runner)
+    except (OSError, subprocess.SubprocessError) as exc:
+        out(f"[!] Update failed: {type(exc).__name__}")
+        if stashed:
+            out("    Your local changes are safe in git stash "
+                "(git stash pop restores them).")
+        return 1
+    if verify.returncode != 0 or verify.stdout.strip() != remote_sha:
+        out("[!] Update could not be verified against origin/main.")
+        return 1
+    after = _read_local_version(repo_dir)
+    out(f"[+] Fully updated to latest main: commit {head_sha[:7]} -> "
+        f"{remote_sha[:7]}, v{before} -> v{after}"
+        + (" (same version, latest code applied)." if after == before else "."))
+    if stashed:
+        out("    Local changes backup: git stash list (restore: git stash pop)")
+    if backup_branch:
+        out(f"    Local commits backup branch: {backup_branch}")
+    out("    If requirements changed, run: pip install -r requirements.txt")
     return 0
-
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(

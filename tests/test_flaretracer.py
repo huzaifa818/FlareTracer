@@ -118,10 +118,16 @@ def test_dependency_free_version_help_selftest(tmp_path):
 # --- --update ---------------------------------------------------------------
 
 class FakeGit:
+    """Simulates git for run_update: HEAD vs origin/main, dirty tree."""
+
     def __init__(self, remote="https://github.com/huzaifa818/FlareTracer.git",
-                 status="", pull_rc=0):
-        self.remote, self.status, self.pull_rc = remote, status, pull_rc
+                 status="", head="aaa1111", remote_head="bbb2222",
+                 ancestor_rc=0, stash_rc=0, fetch_rc=0):
+        self.remote, self.status = remote, status
+        self.head, self.remote_head = head, remote_head
+        self.ancestor_rc, self.stash_rc, self.fetch_rc = ancestor_rc, stash_rc, fetch_rc
         self.calls = []
+        self.reset_done = False
 
     def __call__(self, cmd, **kw):
         self.calls.append(cmd)
@@ -133,34 +139,94 @@ class FakeGit:
         r = R()
         if "get-url" in joined:
             r.stdout = self.remote + "\n"
+        elif "fetch" in joined:
+            r.returncode = self.fetch_rc
         elif "status" in joined:
             r.stdout = self.status
+        elif "rev-parse origin/main" in joined:
+            r.stdout = self.remote_head + "\n"
         elif "rev-parse" in joined:
-            r.stdout = "abc1234\n"
-        elif "pull" in joined:
-            r.returncode = self.pull_rc
-            r.stdout = "Already up to date.\n"
+            r.stdout = (self.remote_head if self.reset_done else self.head) + "\n"
+        elif "stash" in joined:
+            r.returncode = self.stash_rc
+        elif "merge-base" in joined:
+            r.returncode = self.ancestor_rc
+        elif "reset" in joined:
+            self.reset_done = True
         return r
 
 
-def test_update_git_clean_ff_only(tmp_path):
+def _update_repo(tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / "flaretracer.py").write_text('VERSION = "5.1.1"\n')
+
+
+def test_update_git_same_version_new_commit_applied(tmp_path):
+    _update_repo(tmp_path)
     git = FakeGit()
     out = []
     assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 0
-    pull = [c for c in git.calls if "pull" in c][0]
-    assert "--ff-only" in pull
-    assert any("Already up to date: v5.1.1" in line for line in out)
+    assert any("fetch" in c for c in git.calls)
+    assert any("reset" in c and "--hard" in c and "origin/main" in c
+               for c in git.calls)
+    assert any("Fully updated to latest main" in line and "same version" in line
+               for line in out)
 
 
-def test_update_git_dirty_refused(tmp_path):
-    (tmp_path / ".git").mkdir()
-    git = FakeGit(status=" M flaretracer.py\n")
+def test_update_git_already_latest_main(tmp_path):
+    _update_repo(tmp_path)
+    git = FakeGit(head="bbb2222", remote_head="bbb2222")
+    out = []
+    assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 0
+    assert not any("reset" in c for c in git.calls)
+    assert any("Already up to date" in line for line in out)
+
+
+def test_update_git_dirty_changes_stashed_then_updated(tmp_path):
+    _update_repo(tmp_path)
+    git = FakeGit(status=" M flaretracer.py\n?? notes.txt\n")
+    out = []
+    assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 0
+    stash = [c for c in git.calls if "stash" in c][0]
+    assert "--include-untracked" in stash
+    assert any("reset" in c for c in git.calls)
+    assert any("git stash pop" in line for line in out)
+
+
+def test_update_git_dirty_at_latest_main_still_syncs(tmp_path):
+    _update_repo(tmp_path)
+    git = FakeGit(status=" M flaretracer.py\n",
+                  head="bbb2222", remote_head="bbb2222")
+    out = []
+    assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 0
+    assert any("stash" in c for c in git.calls)
+    assert any("reset" in c for c in git.calls)
+
+
+def test_update_git_diverged_local_commits_backed_up(tmp_path):
+    _update_repo(tmp_path)
+    git = FakeGit(ancestor_rc=1)
+    out = []
+    assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 0
+    assert any("branch" in c and any("flaretracer-backup-" in a for a in c)
+               for c in git.calls)
+    assert any("backup branch" in line for line in out)
+
+
+def test_update_git_stash_failure_changes_nothing(tmp_path):
+    _update_repo(tmp_path)
+    git = FakeGit(status=" M flaretracer.py\n", stash_rc=1)
     out = []
     assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 1
-    assert not any("pull" in c for c in git.calls)
-    assert any("local changes" in line for line in out)
+    assert not any("reset" in c for c in git.calls)
+
+
+def test_update_git_fetch_failure_changes_nothing(tmp_path):
+    _update_repo(tmp_path)
+    git = FakeGit(fetch_rc=1)
+    out = []
+    assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 1
+    assert not any("reset" in c or "stash" in c for c in git.calls)
 
 
 def test_update_git_wrong_remote_refused(tmp_path):
@@ -168,20 +234,28 @@ def test_update_git_wrong_remote_refused(tmp_path):
     git = FakeGit(remote="https://github.com/someone/else.git")
     out = []
     assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 1
-    assert not any("pull" in c for c in git.calls)
+    assert not any("fetch" in c or "reset" in c for c in git.calls)
 
 
-def test_update_non_git_newer_and_no_downgrade(tmp_path):
+def test_update_non_git_downloads_main_and_backs_up(tmp_path):
+    import io as _io
+    import zipfile as _zip
+    (tmp_path / "flaretracer.py").write_text('VERSION = "5.1.1"\n# local tweak\n')
+    (tmp_path / "my-notes.txt").write_text("keep me\n")
+    buf = _io.BytesIO()
+    with _zip.ZipFile(buf, "w") as z:
+        z.writestr("FlareTracer-main/flaretracer.py", 'VERSION = "5.1.1"\n# latest main\n')
+        z.writestr("FlareTracer-main/README.md", "readme\n")
     out = []
-    rc = ft.run_update(repo_dir=tmp_path, out=out.append, fetcher=lambda: {
-        "tag_name": "v9.9.9", "html_url": "https://github.com/huzaifa818/FlareTracer/releases/tag/v9.9.9"})
+    rc = ft.run_update(repo_dir=tmp_path, out=out.append,
+                       archive_fetcher=lambda: buf.getvalue())
     assert rc == 0
-    assert any("Update available: v5.1.1 -> v9.9.9" in line for line in out)
-    out = []
-    rc = ft.run_update(repo_dir=tmp_path, out=out.append, fetcher=lambda: {
-        "tag_name": "v3.2.2", "html_url": "https://github.com/huzaifa818/FlareTracer/releases/tag/v3.2.2"})
-    assert rc == 0
-    assert any("not downgrading" in line for line in out)
+    assert "# latest main" in (tmp_path / "flaretracer.py").read_text()
+    assert (tmp_path / "README.md").read_text() == "readme\n"
+    assert (tmp_path / "my-notes.txt").read_text() == "keep me\n"
+    backups = list(tmp_path.glob(".flaretracer-backup-*/flaretracer.py"))
+    assert backups and "# local tweak" in backups[0].read_text()
+    assert any("same version, latest code applied" in line for line in out)
 
 
 # --- neighbor/report normalization ------------------------------------------
