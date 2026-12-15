@@ -68,7 +68,7 @@ A candidate IP is evidence, not proof of the real origin. Shared hosting and sta
 - **Batch mode:** multiple targets, target files, batch concurrency and a scope allowlist
 - **Bounded runs:** provider, hostname, candidate, worker, batch and neighbour caps keep every run under control
 - **Plugins, webhook, signing:** optional local plugins, a webhook summary and Ed25519 report signing
-- **Self-update:** `python flaretracer.py --update` updates from GitHub releases and never downgrades
+- **Self-update:** `python flaretracer.py --update` fully syncs the latest `main` branch, even when the version number is unchanged
 
 ## How It Works
 
@@ -90,7 +90,7 @@ flowchart LR
 | Requirement | Why |
 |---|---|
 | Python 3.10+ (CI tests 3.10, 3.11, 3.12) | FlareTracer itself |
-| git | Clone this repo; `--update` fast-forwards a clean official clone |
+| git | Clone this repo; `--update` syncs the latest `main`, backing up local changes in git stash first |
 | `reportlab` (optional) | PDF reports |
 | `cryptography` (optional) | Ed25519 report signing |
 | Local Tor SOCKS5 proxy (optional) | `--tor` mode |
@@ -257,7 +257,7 @@ python flaretracer.py -t example.com --confirm-scope --webhook
 | `--no-cache` | Do not save scan history |
 | `--plugin-dir DIR` | Load local Python plugins with a `fetch(domain)` function; plugin files are code and run with your privileges, only load plugins you trust |
 | `--tor` | Route supported checks through a local Tor SOCKS5 proxy, see [Tor Mode](#tor-mode) |
-| `--update` | Update from the latest GitHub release, see [Updating](#updating) |
+| `--update` | Fully update to the latest `main` branch, see [Updating](#updating) |
 | `--version` / `--self-test` / `--help` | Work before the scan dependencies are installed |
 
 Run `python flaretracer.py --help` for exact flags.
@@ -327,13 +327,13 @@ Machine-readable stdout stays clean: progress and log lines go to stderr, so JSO
 
 ## Updating
 
-Update from the latest GitHub release with one command:
+Update to the latest `main` branch with one command. Any change pushed to `main` is applied, even when the version number stays the same:
 
 ```bash
 python flaretracer.py --update
 ```
 
-In a clean official git clone, FlareTracer fast-forwards only and refuses to overwrite tracked local changes. In a ZIP copy, it reports the latest release and download link. It never downgrades. After updating, refresh dependencies if needed:
+In an official git clone, local changes are first backed up with `git stash --include-untracked` (restore with `git stash pop`), diverged local commits are kept on a timestamped `flaretracer-backup-*` branch, then the clone is reset to `origin/main` and verified commit-for-commit. In a ZIP copy, the main archive is downloaded and applied, with differing local files backed up in a `.flaretracer-backup-*` folder. After updating, refresh dependencies if needed:
 
 ```bash
 pip install -r requirements.txt
@@ -418,8 +418,8 @@ pip install "cryptography>=41.0.0"
 **Direct DNS is blocked on your network**
 FlareTracer falls back to DNS-over-HTTPS automatically. If results still look thin, check that outbound HTTPS is allowed.
 
-**`--update` refuses to update**
-In a git clone it fast-forwards only and will not overwrite tracked local changes. Commit or stash your changes first, or use a clean clone. It never downgrades.
+**`--update` and local changes**
+Local changes no longer block the update: they are backed up in git stash before syncing to `origin/main`. Restore them afterwards with `git stash pop` if you still need them.
 
 ## Project Structure
 
