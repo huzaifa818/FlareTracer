@@ -7,7 +7,7 @@ authors:
   - family-names: "Khan"
     given-names: "Muhammad Huzaifa"
     affiliation: "CodexFuse"
-version: "4.0.0"
+version: "4.3.2"
 date-released: "2026-12-15"
 repository-code: "https://github.com/huzaifa818/FlareTracer"
 license: MIT

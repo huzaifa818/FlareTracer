@@ -28,5 +28,5 @@
   ],
   "title": "FlareTracer: Passive-First Cloudflare Origin IP Discovery for Authorized Security Testing",
   "upload_type": "software",
-  "version": "4.0.0"
+  "version": "4.3.2"
 }

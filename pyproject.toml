@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "flaretracer"
 dynamic = ["version"]
-description = "Passive-first authorized origin exposure and DNS intelligence"
+description = "Passive-first Cloudflare origin candidate discovery and authorized verification"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -24,21 +24,20 @@ dependencies = [
   "urllib3>=2.0.0",
   "dnspython>=2.4.0",
   "rich>=13.7.0",
-  "reportlab>=4.0",
+  "PySocks>=1.7.1",
 ]
 
 [project.optional-dependencies]
-tor = ["PySocks>=1.7.1"]
 dev = ["pytest>=8.0", "build>=1.2"]
 
 [project.scripts]
 flaretracer = "flaretracer:main"
 
 [tool.setuptools]
-py-modules = ["flaretracer", "flaretracer_core", "_version"]
+py-modules = ["flaretracer"]
 
 [tool.setuptools.dynamic]
-version = { attr = "_version.__version__" }
+version = { attr = "flaretracer.VERSION" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

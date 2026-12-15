@@ -1,27 +1,27 @@
 # FlareTracer
 
-**Passive-first Cloudflare origin candidate discovery for authorized bug bounty, OSINT and penetration testing.**
+**Passive-first Cloudflare origin candidate discovery with optional authorized verification for bug bounty, OSINT and penetration testing.**
 
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-4.0.0-green.svg)](https://github.com/huzaifa818/FlareTracer/releases)
+[![Version](https://img.shields.io/badge/version-4.3.2-green.svg)](https://github.com/huzaifa818/FlareTracer/releases)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25186334.svg)](https://doi.org/10.5281/zenodo.25186334)
 
-FlareTracer v4.0.0 checks public sources first, including Certificate Transparency logs and passive DNS, then resolves the hostnames it finds and scores candidate IPs by the evidence behind them. It is designed for domains you own or are explicitly authorized to assess.
+FlareTracer v4.3.2 starts with public evidence: Certificate Transparency logs, passive DNS, URLScan, Wayback CDX, SPF/MX records and optional API sources. It resolves the hostnames it finds, filters known CDN ranges, scores candidate IPs and can optionally verify non-CDN candidates with Host-header, SNI, HTML, TLS-certificate and favicon checks.
 
-A candidate IP is evidence, not proof of the real origin. Shared hosting and stale DNS records can point to unrelated servers, so always verify a result inside your authorized scope before acting on it.
+A candidate IP is evidence, not proof of the real origin. Shared hosting and stale DNS can point to unrelated servers. Verify every result inside your authorized scope before acting on it.
 
 ## Features
 
-- Passive sources: crt.sh, CertSpotter, AnubisDB, RapidDNS, HackerTarget, AlienVault OTX and ViewDNS
+- Passive sources: crt.sh, CertSpotter, AnubisDB, RapidDNS, HackerTarget, AlienVault OTX, ViewDNS, URLScan, Wayback CDX and SPF/MX
 - Optional API sources: Censys, Shodan and SecurityTrails
-- Cloudflare IP filtering with live Cloudflare ranges and ASN enrichment
-- Evidence-based confidence scoring for every candidate IP
-- Text, JSON, CSV, HTML and PDF reports
-- Multiple targets in one run, with an optional scope allowlist file
-- Optional DNS wordlist expansion, off by default, with wildcard DNS filtering
-- Provider and scan caps so large passive-DNS answers cannot make a run crawl
-- Optional Tor routing for web requests
+- Shodan InternetDB enrichment for candidate IPv4 addresses, with `--no-shodan-internetdb` to disable it
+- Cloudflare range filtering, CDN/WAF fingerprinting and ASN enrichment
+- Optional active verification with `--active`; common-port checks with `--ports`
+- Optional DNS wordlist expansion with `--resolve-subdomains`
+- Text, JSON, HTML, CSV, SARIF and Markdown reports
+- Multiple targets and an optional scope allowlist file
+- Scan-history alerts for newly seen non-CDN candidate IPs
 - Self-update from GitHub releases: `python flaretracer.py --update`
 
 ## Installation
@@ -62,7 +62,7 @@ python flaretracer.py --help
 Expected version output:
 
 ```text
-flaretracer 4.0.0
+FlareTracer 4.3.2
 ```
 
 ### Docker
@@ -77,21 +77,36 @@ docker run --rm flaretracer -t example.com --confirm-scope
 
 Only test a domain you own or have written permission to test. `--confirm-scope` is required on every scan.
 
+Passive-first scan:
+
 ```bash
 python flaretracer.py -t example.com --confirm-scope
 ```
 
-Save a machine-readable report:
+Authorized active verification:
+
+```bash
+python flaretracer.py -t example.com --confirm-scope --active
+```
+
+Machine-readable report to a file:
 
 ```bash
 python flaretracer.py -t example.com --confirm-scope --output json --output-file report.json
+```
+
+JSON can also be written cleanly to stdout for piping; progress and log lines go to stderr:
+
+```bash
+python flaretracer.py -t example.com --confirm-scope --output json > report.json
 ```
 
 Other report formats:
 
 ```bash
 python flaretracer.py -t example.com --confirm-scope --output html --output-file report.html
-python flaretracer.py -t example.com --confirm-scope --output pdf --output-file report.pdf
+python flaretracer.py -t example.com --confirm-scope --output sarif --output-file report.sarif
+python flaretracer.py -t example.com --confirm-scope --output md --output-file report.md
 python flaretracer.py -t example.com --confirm-scope --output csv --output-file report.csv
 ```
 
@@ -131,29 +146,32 @@ In a clean official git clone, FlareTracer fast-forwards only and refuses to ove
 pip install -r requirements.txt
 ```
 
-`--help`, `--version` and `--update` work before the scan dependencies are installed.
+`--help`, `--version`, `--update` and `--self-test` work before the scan dependencies are installed.
 
 ## Useful options
 
-- `--resolve-subdomains` also resolves wordlist names using DNS only. It is off by default. Wildcard DNS is detected first and wildcard answers are filtered out.
-- `--wordlist FILE` uses a custom subdomain wordlist and requires `--resolve-subdomains`.
-- `--refresh-cf-ranges` forces a fresh download of Cloudflare IP ranges. The cached list normally refreshes after 7 days.
-- `--quiet` gives plain output with no banner or colours.
-- `--no-color` keeps the layout without colours.
-- `--tor` routes web requests through a local Tor SOCKS5 proxy. Install the optional dependency first with `pip install PySocks`. DNS lookups still use your normal resolver in this version, so Tor does not make a scan anonymous.
+- `--active` enables Host-header, SNI, HTML, TLS-certificate and favicon verification against non-CDN candidate IPs. This sends requests directly to candidates, so use it only inside your authorized scope.
+- `--ports` checks common ports during active verification.
+- `--resolve-subdomains` expands names with a DNS wordlist. Wildcard DNS is detected and reported because it can make wordlist results noisy.
+- `--wordlist FILE` uses a custom subdomain wordlist.
+- `--refresh-cf-ranges` forces a fresh download of Cloudflare IP ranges. `--update-ranges` is kept as a legacy alias.
+- `--quiet` suppresses banner and progress output.
+- `--no-color` gives plain output with no colours, panels or table drawing.
+- `--no-cache` does not save scan history to SQLite.
+- `--tor` routes public-source web requests through a local Tor SOCKS5 proxy. DNS resolution and active direct-socket verification do not go through Tor in this version, so Tor does not make a scan anonymous.
 
 ## Exit codes
 
-- `0`: at least one origin candidate was found
-- `1`: the run finished but no candidate was found
-- `2`: usage error, or every target failed
+- `0`: at least one potential origin candidate was found
+- `1`: the run finished but no potential origin candidate was found
+- `2`: usage error, missing dependencies, or every target failed
 
 ## Limitations
 
 - Candidate IPs are not confirmed origins and require manual verification.
 - Historical passive DNS can be stale.
-- Public-source and DNS requests can be logged; passive-first does not mean undetected.
-- Tor routing in this version covers web requests, not DNS resolution.
+- Public-source, DNS and active-verification requests can be logged; passive-first does not mean undetected.
+- Tor routing in this version covers public-source web requests only, not DNS or active verification.
 
 ## Development
 
@@ -162,6 +180,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 python -m pytest -q
+python flaretracer.py --self-test
 python flaretracer.py --version
 python flaretracer.py --help
 ```

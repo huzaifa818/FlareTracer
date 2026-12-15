@@ -1,8 +1,10 @@
+# FlareTracer v4.3.2 runtime dependencies (matches the imports in
+# flaretracer.py). --help, --version, --update and --self-test work
+# without any of these installed.
 requests>=2.31.0
 urllib3>=2.0.0
 dnspython>=2.4.0
 rich>=13.7.0
-reportlab>=4.0
-
-# Optional, only for --tor mode:
-# PySocks>=1.7.1
+# Only needed for --tor (imported lazily); listed so Tor routing works
+# out of the box after a normal install.
+PySocks>=1.7.1
