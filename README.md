@@ -6,12 +6,12 @@
 
 ### Passive-First Cloudflare Origin Discovery
 
-**Public evidence first. CDN ranges filtered. Candidates scored. Nothing active runs without confirmed scope.**
+**Public evidence first. CDN ranges filtered. Candidates scored. Nothing active runs without confirmed scope. Use `--strict-passive` for no direct HTTP to the target.**
 
 [![Tests](https://github.com/huzaifa818/FlareTracer/actions/workflows/tests.yml/badge.svg)](https://github.com/huzaifa818/FlareTracer/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2dd4bf.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-38bdf8.svg)](#requirements)
-[![Version](https://img.shields.io/badge/version-5.0.2-2dd4bf.svg)](https://github.com/huzaifa818/FlareTracer/releases)
+[![Version](https://img.shields.io/badge/version-5.1.0-2dd4bf.svg)](https://github.com/huzaifa818/FlareTracer/releases)
 [![Profiles](https://img.shields.io/badge/profiles-5-38bdf8.svg)](#profiles)
 [![Reports](https://img.shields.io/badge/report%20formats-8-2dd4bf.svg)](#reports)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25227400.svg)](https://doi.org/10.5281/zenodo.25227400)
@@ -22,7 +22,7 @@
 
 > **Authorized security testing only.** Every scan requires `--confirm-scope`. Only test a domain you own or have written permission to test.
 
-When a site sits behind Cloudflare, its public DNS usually shows Cloudflare edge IPs instead of the origin server. FlareTracer v5.0.2 looks for origin candidates in public evidence first: Certificate Transparency logs, passive DNS, URLScan, Wayback CDX, SPF/MX records, JavaScript assets and optional API sources. It resolves the hostnames it finds, filters known CDN ranges, scores candidate IPs and can optionally verify non-CDN candidates with Host-header, SNI, HTML, TLS-certificate and favicon checks.
+When a site sits behind Cloudflare, its public DNS usually shows Cloudflare edge IPs instead of the origin server. FlareTracer v5.1.0 looks for origin candidates in public evidence first: Certificate Transparency logs, passive DNS, URLScan, Wayback CDX, SPF/MX records, JavaScript assets and optional API sources. It resolves the hostnames it finds, filters known CDN ranges, scores candidate IPs and can optionally verify non-CDN candidates with Host-header, SNI, HTML, TLS-certificate and favicon checks.
 
 A candidate IP is evidence, not proof of the real origin. Shared hosting and stale DNS can point to unrelated servers. Even a high verification score needs manual confirmation inside your authorized scope before you act on it.
 
@@ -136,8 +136,8 @@ python flaretracer.py --help
 Expected output:
 
 ```text
-FlareTracer 5.0.2
-✓ Self-test passed (v5.0.2).
+FlareTracer 5.1.0
+✓ Self-test passed (v5.1.0).
 ```
 
 ### Optional PDF and signing support
@@ -365,8 +365,8 @@ Tor mode reduces direct network exposure for the supported passive checks. It do
 - [x] Evidence-based scoring and DNS-over-HTTPS fallback (v3.3.0)
 - [x] Consolidated passive-first engine with `--update` in every release (v4.0.0)
 - [x] Broader passive sources and optional active verification (v4.3.2)
-- [x] Scan profiles, JavaScript recon, neighbour checks, Tor mode (v5.0.2)
-- [x] Zenodo DOI for the current release line (v5.0.2)
+- [x] Scan profiles, JavaScript recon, neighbour checks, Tor mode (v5.1.0)
+- [x] Zenodo DOI for the v5.0.2 release
 - [ ] More passive sources as reliable public feeds appear
 
 ## Exit Codes

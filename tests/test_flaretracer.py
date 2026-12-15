@@ -1,4 +1,4 @@
-"""Focused tests for FlareTracer v5.0.2 consolidation fixes.
+"""Focused tests for FlareTracer v5.1.0 consolidation fixes.
 
 Network and git are mocked; no target is scanned.
 """
@@ -56,7 +56,7 @@ def weird_report():
 # --- branding / version / env-only secrets ---------------------------------
 
 def test_version_and_branding():
-    assert ft.VERSION == "5.0.2"
+    assert ft.VERSION == "5.1.0"
     assert ft.GITHUB_REPO == "huzaifa818/FlareTracer"
     text = (STAGE / "flaretracer.py").read_text()
     assert "FlareTracePro" not in text
@@ -108,11 +108,11 @@ def _run_without_deps(tmp_path, *argv):
 
 def test_dependency_free_version_help_selftest(tmp_path):
     version = _run_without_deps(tmp_path, "--version")
-    assert version.returncode == 0 and "FlareTracer 5.0.2" in version.stdout
+    assert version.returncode == 0 and "FlareTracer 5.1.0" in version.stdout
     help_run = _run_without_deps(tmp_path, "--help")
     assert help_run.returncode == 0 and "--update" in help_run.stdout
     selftest = _run_without_deps(tmp_path, "--self-test")
-    assert selftest.returncode == 0 and "Self-test passed (v5.0.2)" in selftest.stdout
+    assert selftest.returncode == 0 and "Self-test passed (v5.1.0)" in selftest.stdout
 
 
 # --- --update ---------------------------------------------------------------
@@ -145,13 +145,13 @@ class FakeGit:
 
 def test_update_git_clean_ff_only(tmp_path):
     (tmp_path / ".git").mkdir()
-    (tmp_path / "flaretracer.py").write_text('VERSION = "5.0.2"\n')
+    (tmp_path / "flaretracer.py").write_text('VERSION = "5.1.0"\n')
     git = FakeGit()
     out = []
     assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 0
     pull = [c for c in git.calls if "pull" in c][0]
     assert "--ff-only" in pull
-    assert any("Already up to date: v5.0.2" in line for line in out)
+    assert any("Already up to date: v5.1.0" in line for line in out)
 
 
 def test_update_git_dirty_refused(tmp_path):
@@ -176,7 +176,7 @@ def test_update_non_git_newer_and_no_downgrade(tmp_path):
     rc = ft.run_update(repo_dir=tmp_path, out=out.append, fetcher=lambda: {
         "tag_name": "v9.9.9", "html_url": "https://github.com/huzaifa818/FlareTracer/releases/tag/v9.9.9"})
     assert rc == 0
-    assert any("Update available: v5.0.2 -> v9.9.9" in line for line in out)
+    assert any("Update available: v5.1.0 -> v9.9.9" in line for line in out)
     out = []
     rc = ft.run_update(repo_dir=tmp_path, out=out.append, fetcher=lambda: {
         "tag_name": "v3.2.2", "html_url": "https://github.com/huzaifa818/FlareTracer/releases/tag/v3.2.2"})
@@ -190,16 +190,16 @@ def test_all_renderers_survive_weird_shapes():
     reports = [weird_report()]
     assert "93.184.216.35" in ft.render_text(reports)
     data = json.loads(json.dumps(ft.report_to_dict(weird_report())))
-    assert data["tool"] == "FlareTracer" and data["version"] == "5.0.2"
+    assert data["tool"] == "FlareTracer" and data["version"] == "5.1.0"
     assert [n["ip"] for n in data["neighbor_ips"]] == ["93.184.216.35", "93.184.216.36"]
     html_out = ft.render_html([weird_report()])
-    assert "FLARETRACER v5.0.2" in html_out
+    assert "FLARETRACER v5.1.0" in html_out
     sarif = json.loads(ft.render_sarif([weird_report()]))
     driver = sarif["runs"][0]["tool"]["driver"]
     assert driver["name"] == "FlareTracer"
     assert driver["informationUri"] == "https://github.com/huzaifa818/FlareTracer"
     assert "flaretracer-origin-exposure" in ft.render_nuclei([weird_report()])
-    assert "# FlareTracer v5.0.2" in ft.render_markdown([weird_report()])
+    assert "# FlareTracer v5.1.0" in ft.render_markdown([weird_report()])
     assert "93.184.216.34" in ft.render_csv([weird_report()])
     try:
         pdf = ft.render_pdf([weird_report()])
@@ -432,7 +432,7 @@ def _mock_scan(monkeypatch):
     ("json", lambda out: json.loads(out)["tool"] == "FlareTracer"),
     ("sarif", lambda out: json.loads(out)["version"] == "2.1.0"),
     ("csv", lambda out: out.startswith("target,ip,")),
-    ("md", lambda out: out.startswith("# FlareTracer v5.0.2")),
+    ("md", lambda out: out.startswith("# FlareTracer v5.1.0")),
     ("nuclei", lambda out: out.startswith("id: flaretracer-")),
 ])
 def test_machine_stdout_not_polluted(monkeypatch, capsys, fmt, check):
@@ -485,3 +485,14 @@ def test_direct_dns_failure_falls_back_to_doh(monkeypatch):
         lambda hostname, qtype: ["93.184.216.34"] if qtype == "A" else [])
     assert ft.resolve_records("example.com") == [
         {"host": "example.com", "ip": "93.184.216.34", "type": "A"}]
+
+def test_v510_review_fixes():
+    assert ft._host_in_scope("api.example.com", "example.com")
+    assert not ft._host_in_scope("evil-example.com", "example.com")
+    assert ft._cert_name_matches("*.example.com", "api.example.com")
+    assert not ft._cert_name_matches("*.example.com", "a.b.example.com")
+    assert not ft._cert_matches_host({"subject":"CN=notexample.com","san":"DNS:notexample.com"}, ("example.com",))
+    assert ft._dedupe_label("Hostinger CDN (hcdn)", "Hostinger CDN (hcdn) | WAF") == "Hostinger CDN (hcdn) | WAF"
+    assert ft.passive_score(["dns"]) > ft.passive_score(["AnubisDB"])
+    assert ft.passive_score(["dns","crt.sh","CertSpotter"]) <= 75
+    assert ft.fingerprint_asn_cdn("AS47583 Hostinger") == "Hostinger CDN (hcdn)"

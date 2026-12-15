@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FlareTracer v5.0.2 - Cloudflare Origin Discovery Suite.
+FlareTracer v5.1.0 - Cloudflare Origin Discovery Suite.
 Combines FlareTracer + CloudKill + Unwaf + WafW00f.
 Author: huzaifa818 | License: MIT
 Repository: https://github.com/huzaifa818/FlareTracer
@@ -89,7 +89,7 @@ except ImportError:  # pragma: no cover - plain fallback without rich
 if urllib3 is not None:
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "5.0.2"
+VERSION = "5.1.0"
 GITHUB_REPO = "huzaifa818/FlareTracer"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 CF_ASN = "AS13335"
@@ -172,7 +172,7 @@ BANNER = r"""
  | |    | | (_| | | |  __/   | | | | (_| | (_|  __/ |
  |_|    |_|\__,_|_|  \___|   |_|_|  \__,_|\___\___|_|
 
-        v5.0.2  |  Passive-First Origin Discovery  |  by huzaifa818
+        v5.1.0  |  Passive-First Origin Discovery  |  by huzaifa818
 """
 
 try:
@@ -707,6 +707,39 @@ def fingerprint_cdn_from_headers(headers: Dict[str, str]) -> Tuple[bool, str]:
     return False, ""
 
 
+def _host_in_scope(host: str, domain: str) -> bool:
+    h=(host or "").strip().lower().rstrip("."); d=(domain or "").strip().lower().rstrip(".")
+    return bool(h and d and (h==d or h.endswith("."+d)))
+
+def _cert_name_matches(name: str, host: str) -> bool:
+    n=(name or "").strip().lower().rstrip("."); h=(host or "").strip().lower().rstrip(".")
+    if not n or not h: return False
+    if n.startswith("*."):
+        base=n[2:]; return h.endswith("."+base) and h[:-len(base)-1] and "." not in h[:-len(base)-1]
+    return n==h
+
+def _cert_matches_host(parsed: Dict[str,str], hosts) -> bool:
+    names=re.findall(r"DNS:([^,\s]+)", parsed.get("san","") or "")
+    cn=re.search(r"(?:^|[,/])\s*CN\s*=\s*([^,/]+)", parsed.get("subject","") or "")
+    if cn: names.append(cn.group(1).strip())
+    return any(_cert_name_matches(n,h) for n in names for h in hosts if h)
+
+def _dedupe_label(*parts: str) -> str:
+    seen=[]; 
+    for part in parts:
+        for item in str(part or "").split(" | "):
+            item=item.strip()
+            if item and item.lower() not in [x.lower() for x in seen]: seen.append(item)
+    return " | ".join(seen)
+
+_SOURCE_WEIGHTS={"target_dns":30,"dns":25,"SPF_MX":22,"ViewDNS":20,"crt.sh":15,"CertSpotter":15,"URLScan":12,"WaybackCDX":10,"JSRecon":10,"AlienVault":10,"AnubisDB":8,"RapidDNS":8,"HackerTarget":8,"SubdomainCenter":8,"Censys":18,"Shodan":15,"SecurityTrails":18,"DNSDumpster":12}
+def passive_score(sources) -> float:
+    weights=sorted((_SOURCE_WEIGHTS.get(x,6) for x in set(sources or [])), reverse=True)
+    if not weights: return 0.0
+    # diminishing returns for correlated sources, cap below active confirmation
+    return round(min(75.0, weights[0]+sum(w*0.35 for w in weights[1:])),1)
+
+
 def fingerprint_asn_cdn(asn: str) -> str:
     a = asn.lower()
     if "13335" in a or "cloudflare" in a:
@@ -724,7 +757,7 @@ def fingerprint_asn_cdn(asn: str) -> str:
     if "396982" in a or "google" in a:
         return "Google Cloud"
     if "47583" in a or "hostinger" in a:
-        return "Hostinger (Provider)"
+        return "Hostinger CDN (hcdn)"
     return ""
 
 
@@ -1329,11 +1362,12 @@ def src_js_recon(domain: str, baseline_html: str) -> Tuple[List[str], List[str],
                 u = "https:" + u
             elif u.startswith("/"):
                 u = base + u
-            if domain.lower() in u.lower():
+            host = urllib.parse.urlsplit(u).hostname or ""
+            if _host_in_scope(host, domain):
                 js_urls.append(u)
     for u in js_urls[:8]:
         try:
-            r = http_get(u, timeout=8)
+            r = http_get(u, timeout=8, allow_redirects=False)
             if r.status_code != 200:
                 continue
             txt = r.text or ""
@@ -1669,16 +1703,15 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
             html_sim = 50.0 if status_code in (200, 301, 302) else 0.0
         else:
             html_sim = 70.0 if status_code in (200, 301, 302, 401) else 30.0
-        loc = resp_headers.get("location", "").lower()
-        if status_code in (301, 302) and (domain.lower() in loc or try_host.lower() in loc):
+        loc = resp_headers.get("location", "")
+        loc_host = urllib.parse.urlsplit(loc).hostname or ""
+        if status_code in (301, 302) and (_host_in_scope(loc_host, domain) or loc_host.lower()==try_host.lower()):
             html_sim = max(html_sim, 80.0)
         der = cert_der_used or _get_cert_der(ip, try_host, 443)
         ssl_sim = 0.0
         if der:
             parsed = _parse_cert_der(der)
-            txt = (parsed["subject"] + " " + parsed["san"]).lower()
-            if (try_host.lower() in txt or domain.lower() in txt
-                or f"*.{domain.lower()}" in txt or f"*.{try_host.lower()}" in txt
+            if (_cert_matches_host(parsed, (try_host, domain))
                 or (baseline_cert_der and der == baseline_cert_der)):
                 ssl_sim = 100.0
             else:
@@ -1862,7 +1895,8 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
     cdn_detected, cdn_type = False, ""
     server_note = ""
 
-    for scheme in ("https", "http"):
+    strict_passive = bool(getattr(args, "strict_passive", False))
+    for scheme in (() if strict_passive else ("https", "http")):
         try:
             base_r = http_get(f"{scheme}://{target}/", timeout=10)
             baseline_headers = {k.lower(): v.lower() for k, v in base_r.headers.items()}
@@ -1887,7 +1921,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
 
     info(f"{target} -> {', '.join(target_ips)} | CDN/WAF: {cdn_type or server_note or 'None detected'}")
 
-    favicon = get_favicon_hashes_from_url(f"https://{target}")
+    favicon = {} if strict_passive else get_favicon_hashes_from_url(f"https://{target}")
     if favicon:
         info(f"Favicon MMH3={favicon['mmh3']} MD5={favicon['md5'][:12]}...")
 
@@ -1920,7 +1954,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         tasks.append(("Shodan", lambda: src_shodan(target, args.shodan_key)))
     if args.securitytrails_key:
         tasks.append(("SecurityTrails", lambda: src_securitytrails(target, args.securitytrails_key)))
-    if args.js_recon:
+    if args.js_recon and not strict_passive:
         tasks.append(("JSRecon", lambda: src_js_recon(target, baseline_html_raw)))
 
     for pname, pfunc in plugins:
@@ -2053,7 +2087,8 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         # BUG FIX: Treat all major CDN ASNs as CDN, not just Cloudflare
         cdn_asns = ("AWS / CloudFront", "Akamai", "Fastly", "Imperva",
                     "Microsoft / Azure", "Google Cloud", "Cloudflare")
-        is_cdn = cf_range or any(c in asn_cdn for c in cdn_asns)
+        hostinger_cdn = asn_cdn.startswith("Hostinger") and "hostinger" in (cdn_type or "").lower()
+        is_cdn = cf_range or hostinger_cdn or any(c in asn_cdn for c in cdn_asns)
         cdn_name = "Cloudflare" if cf_range else asn_cdn
         if ip in target_ips and cdn_detected:
             is_cdn = True
@@ -2149,7 +2184,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                     c["score"] = 100.0
                 else:
                     c["classification"] = "potential_origin_candidate"
-                    c["score"] = 65.0 if len(c["sources"]) >= 2 else 45.0
+                    c["score"] = passive_score(c.get("sources"))
                 potential_origins.append(c)
             else:
                 c["classification"] = f"CDN_EDGE ({c['cdn_name'] or 'CDN'})"
@@ -2167,7 +2202,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         target_ips=target_ips,
         behind_cdn=cdn_detected,
         cdn_type=cdn_type or ("Direct / Origin Server" if not cdn_detected else ""),
-        waf_notes=server_note,
+        waf_notes=_dedupe_label(server_note) if _dedupe_label(server_note).lower() != (cdn_type or "").lower() else "",
         favicon=favicon,
         js_endpoints=sorted(set(js_endpoints))[:50],
         neighbor_ips=neighbor_results,
@@ -2402,9 +2437,7 @@ def render_html(reports: List[ScanReport]) -> str:
         )
         fav_str = ", ".join(f"{k}={v}" for k, v in r.favicon.items()) if r.favicon else "N/A"
         ep_str = ", ".join(r.js_endpoints[:20]) if r.js_endpoints else "None"
-        header_note = r.cdn_type
-        if r.waf_notes and r.waf_notes != r.cdn_type:
-            header_note = f"{r.cdn_type} | {r.waf_notes}"
+        header_note = _dedupe_label(r.cdn_type, r.waf_notes)
         sections.append(f"""
         <div class="terminal">
             <div class="banner">FLARETRACER v{VERSION} — ORIGIN & CDN/WAF ASSESSMENT</div>
@@ -2624,9 +2657,7 @@ def render_cli(reports: List[ScanReport]) -> None:
         return
     for r in reports:
         console.print()
-        cdn_label = r.cdn_type or ""
-        if r.waf_notes and r.waf_notes != cdn_label:
-            cdn_label = f"{cdn_label} | {r.waf_notes}" if cdn_label else r.waf_notes
+        cdn_label = _dedupe_label(r.cdn_type, r.waf_notes)
         cdn_label = cdn_label or "None detected"
         summary = "\n".join([
             f"[bold]Target:[/bold]             {escape(r.target)}",
@@ -2927,6 +2958,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Check common ports during active verification (refused with --tor)")
     p.add_argument("--scan-neighbors", action="store_true",
                    help="Scan /24 neighbors of confirmed origins (refused with --tor)")
+    p.add_argument("--strict-passive", action="store_true",
+                   help="No direct HTTP to target: skip baseline homepage/favicon/JS fetch (passive sources + DNS only)")
     p.add_argument("--js-recon", action="store_true",
                    help="Enable JS Recon (fetch JS assets and extract endpoints/subdomains)")
     p.add_argument("--profile", choices=list(PROFILES.keys()), default="researcher",
@@ -2981,7 +3014,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_self_test() -> int:
-    assert VERSION == "5.0.2"
+    assert VERSION == "5.1.0"
     assert strip_wildcard("*.example.com") == "example.com"
     assert is_subdomain_of("api.example.com", "example.com")
     assert not is_subdomain_of("notexample.com", "example.com")
@@ -2991,13 +3024,17 @@ def run_self_test() -> int:
     assert _decode_chunked(b"5\r\nhello\r\n0\r\n\r\n") == b"hello"
     cdn_ok, name = fingerprint_cdn_from_headers({"Server": "cloudflare", "CF-RAY": "abc"})
     assert cdn_ok and name == "Cloudflare"
+    assert _host_in_scope("api.example.com","example.com") and not _host_in_scope("evil-example.com","example.com")
+    assert _cert_name_matches("*.example.com","api.example.com") and not _cert_name_matches("*.example.com","a.b.example.com") and not _cert_name_matches("notexample.com","example.com")
+    assert _dedupe_label("Hostinger CDN (hcdn)","Hostinger CDN (hcdn) | WAF")=="Hostinger CDN (hcdn) | WAF"
+    assert passive_score(["dns"]) > passive_score(["AnubisDB"]) and passive_score(["dns","crt.sh"]) < 75
     assert clean_names(["ok.example.com", "bad name.example.com", 42, "evil.com"],
                        "example.com") == ["ok.example.com"]
     assert validate_plugin_result("bogus", "example.com")[0] == []
     assert normalize_candidate({"ip": "8.8.8.8", "score": "x"})["score"] == 0.0
     assert normalize_candidate({"ip": "not-an-ip"}) is None
     assert "hunter2secret" not in _redact("Authorization: Bearer hunter2secret")
-    assert _parse_version("v5.0.2") > _parse_version("5.0.0")
+    assert _parse_version("v5.1.0") > _parse_version("5.0.2")
     console.print(f"[bold green]✓ Self-test passed (v{VERSION}).[/bold green]")
     return 0
 
@@ -3056,6 +3093,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("provide -t/--target or --targets-file")
     if not args.confirm_scope:
         parser.error("--confirm-scope is required")
+    if (args.ports or args.scan_neighbors) and not args.active:
+        parser.error("--ports and --scan-neighbors require --active")
+    if getattr(args, "strict_passive", False) and (args.active or args.ports or args.scan_neighbors or args.js_recon):
+        parser.error("--strict-passive cannot be combined with --active/--ports/--scan-neighbors/--js-recon")
     if args.tor and (args.active or args.ports or args.scan_neighbors):
         parser.error("--tor cannot be combined with --active/--ports/"
                      "--scan-neighbors: direct-IP/SNI/port/neighbour checks "
