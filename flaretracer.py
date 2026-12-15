@@ -1046,7 +1046,9 @@ def asn_lookup(ip: str) -> str:
             if r.status_code == 200 and "," in txt and not txt.lower().startswith("error"):
                 parts = txt.split(",")
                 if len(parts) >= 3:
-                    val = f"{parts[1].strip().strip('\"')} {parts[2].strip().strip('\"')}".strip()
+                    asn_name = parts[1].strip().strip('"')
+                    asn_org = parts[2].strip().strip('"')
+                    val = f"{asn_name} {asn_org}".strip()
                 elif len(parts) >= 2:
                     val = parts[1].strip().strip('"')
                 else:
