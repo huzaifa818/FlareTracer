@@ -5,9 +5,7 @@
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-5.0.2-green.svg)](https://github.com/huzaifa818/FlareTracer/releases)
-[![DOI (v3.2.2 archive)](https://zenodo.org/badge/DOI/10.5281/zenodo.25186334.svg)](https://doi.org/10.5281/zenodo.25186334)
-
-> Note: the DOI above archives FlareTracer v3.2.2. A v5.0.2 archive DOI will replace it once Zenodo processing completes.
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25227400.svg)](https://doi.org/10.5281/zenodo.25227400)
 
 When a site sits behind Cloudflare, its public DNS usually shows Cloudflare edge IPs instead of the origin server. FlareTracer v5.0.2 looks for origin candidates in public evidence first: Certificate Transparency logs, passive DNS, URLScan, Wayback CDX, SPF/MX records, JavaScript assets and optional API sources. It resolves the hostnames it finds, filters known CDN ranges, scores candidate IPs and can optionally verify non-CDN candidates with Host-header, SNI, HTML, TLS-certificate and favicon checks.
 
@@ -263,9 +261,9 @@ python flaretracer.py --help
 
 ## Citation
 
-The archived Zenodo DOI currently applies to FlareTracer v3.2.2:
+The archived Zenodo DOI for FlareTracer v5.0.2 is [10.5281/zenodo.25227400](https://doi.org/10.5281/zenodo.25227400) (concept DOI for all versions: [10.5281/zenodo.25186333](https://doi.org/10.5281/zenodo.25186333)):
 
-> Khan, Muhammad Huzaifa. *FlareTracer: Passive-First Cloudflare Origin IP Discovery for Authorized Security Testing* (Version 3.2.2). Zenodo. https://doi.org/10.5281/zenodo.25186334
+> Khan, Muhammad Huzaifa. *FlareTracer: Passive-First Cloudflare Origin IP Discovery for Authorized Security Testing* (Version 5.0.2). Zenodo. https://doi.org/10.5281/zenodo.25227400
 
 ## Safety
 
