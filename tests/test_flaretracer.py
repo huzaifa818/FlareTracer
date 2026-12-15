@@ -510,10 +510,19 @@ def test_candidate_diagnostics_preserved():
 
 
 def test_cloudflare_asn_outside_ranges_is_cdn():
-    assert ft.fingerprint_asn_cdn("AS13335 LOVABLE-APP") == "Cloudflare"
+    assert ft.fingerprint_asn_cdn("AS13335 LOVABLE-APP").startswith("Cloudflare")
     assert ft.fingerprint_asn_cdn("AS133350 Example") == ""
 
 
 def test_passive_verify_command_format():
     assert ft._format_curl_cmd("www.example.com", "2a07:8240::204") == \
         "curl -sk --resolve www.example.com:443:[2a07:8240::204] https://www.example.com/"
+
+
+def test_serverless_detection():
+    assert ft.fingerprint_asn_cdn("AS13335 LOVABLE-APP").startswith("Cloudflare Serverless")
+    is_cdn, name = ft.fingerprint_cdn_from_headers(
+        {"cf-ray": "abc", "x-deployment-id": "d1", "server": "cloudflare"})
+    assert is_cdn and "Serverless" in name
+    is_cdn, name = ft.fingerprint_cdn_from_headers({"server": "cloudflare", "cf-ray": "x"})
+    assert is_cdn and name == "Cloudflare"

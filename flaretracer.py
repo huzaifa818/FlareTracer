@@ -662,6 +662,11 @@ def fingerprint_cdn_from_headers(headers: Dict[str, str]) -> Tuple[bool, str]:
     srv = h.get("server", "")
     via = h.get("via", "")
     cookie = str(h.get("set-cookie", ""))
+    hdr_blob = " ".join(f"{k}:{v}" for k, v in h.items())
+    if "lovable" in hdr_blob:
+        return True, "Cloudflare Serverless (Lovable)"
+    if "x-deployment-id" in h and ("cf-ray" in h or "cloudflare" in srv):
+        return True, "Cloudflare Serverless (Workers/Pages)"
     if "cf-ray" in h or "cloudflare" in srv or "__cf_bm" in cookie:
         return True, "Cloudflare"
     if "hcdn" in srv or "x-hcdn-request-id" in h:
@@ -742,6 +747,8 @@ def passive_score(sources) -> float:
 
 def fingerprint_asn_cdn(asn: str) -> str:
     a = asn.lower()
+    if "lovable" in a:
+        return "Cloudflare Serverless (Lovable)"
     if re.search(r"(?<!\d)13335(?!\d)", a) or "cloudflare" in a:
         return "Cloudflare"
     if "16509" in a or "amazon" in a:
@@ -2114,11 +2121,11 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         is_cdn = cf_range
         cdn_name = "Cloudflare" if cf_range else ""
         cdn_evidence = "cloudflare_range" if cf_range else ""
-        if asn_cdn == "Cloudflare":
+        if asn_cdn.startswith("Cloudflare"):
             # AS13335 is Cloudflare itself, unlike a hosting provider ASN.
             # Some Cloudflare addresses sit outside the published ranges.
             is_cdn = True
-            cdn_name = "Cloudflare"
+            cdn_name = asn_cdn
             cdn_evidence = cdn_evidence or "cloudflare_asn"
         if ip in target_ips and cdn_detected:
             is_cdn = True
@@ -2190,6 +2197,18 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                 potential_origins.append(c)
                 success(f"🔥 CONFIRMED ORIGIN: {c['ip']} (Score: {c['score']}%, Host: {c.get('matched_host') or target})")
             elif cls == "POTENTIAL_ORIGIN":
+                potential_origins.append(c)
+            elif not c["is_cdn"] and cls in ("UNREACHABLE", "UNLIKELY_ORIGIN"):
+                # Direct-IP block (firewall/mTLS) is not proof of no origin:
+                # retain candidate with passive-evidence score for manual
+                # TLS/SNI check instead of dropping it in active mode.
+                c["score"] = max(float(c.get("score") or 0.0),
+                                 passive_score(c.get("sources")))
+                if cls == "UNREACHABLE":
+                    c["verification_status"] = "UNREACHABLE_BLOCKED"
+                    c["rejection_reason"] = (
+                        "Direct IP blocked/unreachable (firewall/mTLS?); "
+                        "retained on passive evidence, manual TLS/SNI check")
                 potential_origins.append(c)
 
         if getattr(args, "scan_neighbors", False) and _TOR_MODE:
@@ -2714,7 +2733,7 @@ def render_cli(reports: List[ScanReport]) -> None:
             f"[bold]Discovery:[/bold]          {len(r.candidates)} candidate(s) from passive/DNS evidence",
             f"[bold]Verification:[/bold]       " + ", ".join(
                 f"{k}={sum(1 for c in r.candidates if c.get('verification_status') == k)}"
-                for k in ("CDN_FILTERED", "UNREACHABLE", "TLS_FAILED", "LOW_CONFIDENCE", "POTENTIAL_ORIGIN", "CONFIRMED_ORIGIN", "DISCOVERED")
+                for k in ("CDN_FILTERED", "UNREACHABLE", "UNREACHABLE_BLOCKED", "TLS_FAILED", "LOW_CONFIDENCE", "POTENTIAL_ORIGIN", "CONFIRMED_ORIGIN", "DISCOVERED")
                 if any(c.get('verification_status') == k for c in r.candidates)) or "not run",
         ])
         console.print(Panel(summary, title="[bold blue]Scan Summary[/bold blue]"))
@@ -2750,6 +2769,7 @@ def render_cli(reports: List[ScanReport]) -> None:
                     "[bold green]CONFIRMED 🔥[/bold green]" if cls == "CONFIRMED_ORIGIN"
                     else "[bold green]DIRECT TARGET 🔥[/bold green]" if cls == "DIRECT_TARGET_ORIGIN"
                     else "[yellow]POTENTIAL[/yellow]" if cls == "POTENTIAL_ORIGIN"
+                    else "[yellow]UNREACHABLE (retained)[/yellow]" if cls == "UNREACHABLE"
                     else "[cyan]CANDIDATE[/cyan]"
                 )
                 hosts = ", ".join(c.get("dns_hosts", [])[:2])
