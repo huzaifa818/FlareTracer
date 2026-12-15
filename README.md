@@ -299,7 +299,7 @@ python flaretracer.py -t example.com --confirm-scope --active --profile bugbount
 <details>
 <summary><b>Optional API sources (environment-variable keys)</b></summary>
 
-`Censys`, `Shodan`, `SecurityTrails`, `DNSDumpster`
+`Censys`, `Shodan` (cert CN + favicon MMH3 hash pivot), `SecurityTrails` (subdomains + historical A records), `DNSDumpster`
 
 </details>
 
@@ -309,6 +309,17 @@ python flaretracer.py -t example.com --confirm-scope --active --profile bugbount
 Shodan InternetDB for candidate IPv4 addresses (disable with `--no-shodan-internetdb`), ASN enrichment, CDN/WAF fingerprinting, DNS-over-HTTPS fallback when direct DNS is blocked.
 
 </details>
+
+### Validation hints adopted from peer tools
+
+Ideas (not code) reviewed from CloudKill, unwaf, origindive, CF-Hero,
+CloudFlair, CloudFail, CloudRecon, hakoriginfinder and favup: favicon-hash
+discovery, historical-DNS A records, HTML similarity blended with token
+overlap, certificate SAN cardinality as a shared-hosting risk signal, and
+bare-IP vs Host-header divergence. ASN-range / neighbor sweeping and
+proxy rotation are deliberately not included: they scan third-party
+address space and do not fit the confirmed-scope model. `CONFIRMED`
+remains a heuristic label, not proof; manual verification is required.
 
 ## Reports
 

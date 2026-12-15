@@ -749,7 +749,7 @@ def _dedupe_label(*parts: str) -> str:
             if item and item.lower() not in [x.lower() for x in seen]: seen.append(item)
     return " | ".join(seen)
 
-_SOURCE_WEIGHTS={"target_dns":1.8,"dns":1.6,"SPF_MX":1.3,"ViewDNS":1.1,"crt.sh":0.9,"CertSpotter":0.9,"URLScan":0.8,"WaybackCDX":0.6,"JSRecon":0.7,"AlienVault":0.6,"AnubisDB":0.5,"RapidDNS":0.5,"HackerTarget":0.5,"SubdomainCenter":0.5,"Censys":1.1,"Shodan":0.9,"SecurityTrails":1.1,"DNSDumpster":0.8}
+_SOURCE_WEIGHTS={"target_dns":1.8,"dns":1.6,"SPF_MX":1.3,"ViewDNS":1.1,"crt.sh":0.9,"CertSpotter":0.9,"URLScan":0.8,"WaybackCDX":0.6,"JSRecon":0.7,"AlienVault":0.6,"AnubisDB":0.5,"RapidDNS":0.5,"HackerTarget":0.5,"SubdomainCenter":0.5,"Censys":1.1,"Shodan":0.9,"ShodanFavicon":1.2,"SecurityTrails":1.1,"SecurityTrailsHistory":1.2,"DNSDumpster":0.8}
 # DOES: Differential Origin Echo Scoring. Hand-weighted log-odds model
 # (weights are expert-set, NOT fitted/calibrated on a ground-truth set;
 # does_probability is a model score, not an empirical probability):
@@ -760,14 +760,14 @@ _SOURCE_WEIGHTS={"target_dns":1.8,"dns":1.6,"SPF_MX":1.3,"ViewDNS":1.1,"crt.sh":
 # subtracts. CONFIRMED needs agreement across independent clusters.
 _DOES_WEIGHTS={"tls_san_exact":3.2,"validator_echo":2.4,"error_echo":1.8,
  "header_echo":1.2,"protocol_echo":1.0,"timing_echo":0.9,"favicon_echo":1.6,
- "html_echo":1.8,"paas_header_echo":0.8,"passive_dns":0.8,"ct_hostname":0.5,
+ "html_echo":1.8,"paas_header_echo":0.8,"bare_ip_divergence":0.5,"passive_dns":0.8,"ct_hostname":0.5,
  "cdn_asn":-4.0,"serverless":-5.0,"unreachable":-0.4,"tls_mismatch":-2.5,
  "content_mismatch":-2.0,"stale_dns":-1.0,"shared_hosting":-1.2}
 _DOES_CLUSTERS={"tls_san_exact":"network","tls_mismatch":"network",
  "protocol_echo":"network","timing_echo":"temporal","stale_dns":"temporal",
  "favicon_echo":"application","error_echo":"application",
  "content_mismatch":"application","validator_echo":"application",
- "html_echo":"application","header_echo":"application",
+ "html_echo":"application","header_echo":"application","bare_ip_divergence":"network",
  "paas_header_echo":"application"}
 def does_score(echoes=None, sources=None) -> Dict[str, Any]:
     log_odds=-2.2; reasons=[]; seen={}
@@ -1536,6 +1536,45 @@ def src_shodan(domain: str, key: str) -> List[str]:
     return []
 
 
+def src_shodan_favicon(mmh3: str, key: str) -> List[str]:
+    """Favicon-hash pivot (favup/CloudKill hint): hosts serving same icon."""
+    if not key or not str(mmh3).lstrip("-").isdigit():
+        return []
+    _register_secret(key)
+    try:
+        r = http_get("https://api.shodan.io/shodan/host/search",
+                     params={"key": key, "query": f"http.favicon.hash:{mmh3}"}, timeout=25)
+        if r.status_code == 200:
+            payload = r.json()
+            matches = payload.get("matches", []) if isinstance(payload, dict) else []
+            return clean_ips([m.get("ip_str", "") for m in matches if isinstance(m, dict)])
+    except Exception as exc:
+        debug_exc(exc, "shodan-favicon")
+    return []
+
+
+def src_securitytrails_history(domain: str, key: str) -> List[str]:
+    """Historical A records (CF-Hero/unwaf hint), not just subdomains."""
+    if not key:
+        return []
+    _register_secret(key)
+    ips: List[str] = []
+    try:
+        r = http_get(f"https://api.securitytrails.com/v1/history/{domain}/dns/a",
+                     headers={"APIKEY": key}, timeout=25)
+        if r.status_code == 200:
+            payload = r.json()
+            for rec in (payload.get("records", []) if isinstance(payload, dict) else []):
+                if not isinstance(rec, dict):
+                    continue
+                for val in rec.get("values", []) or []:
+                    if isinstance(val, dict) and val.get("ip"):
+                        ips.append(str(val["ip"]))
+    except Exception as exc:
+        debug_exc(exc, "securitytrails-history")
+    return clean_ips(ips)
+
+
 def src_securitytrails(domain: str, key: str) -> List[str]:
     if not key:
         return []
@@ -1667,6 +1706,20 @@ def _normalize_html(text: str) -> str:
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", text)
     return text.strip().lower()[:20000]
+
+
+def _html_similarity(a: str, b: str) -> float:
+    """Blend sequence ratio with token Jaccard (dynamic-page tolerant)."""
+    if not a or not b:
+        return 0.0
+    seq = difflib.SequenceMatcher(None, a, b).ratio()
+    ta, tb = set(a.split()), set(b.split())
+    jac = len(ta & tb) / len(ta | tb) if ta and tb else 0.0
+    return round((0.6 * seq + 0.4 * jac) * 100, 1)
+
+
+def _cert_san_count(parsed: Dict[str, str]) -> int:
+    return len(re.findall(r"DNS:", parsed.get("san", "") or ""))
 
 
 def _get_cert_der(ip: str, sni_hostname: str, port: int = 443) -> Optional[bytes]:
@@ -1807,7 +1860,7 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
         html_sim = 0.0
         if try_host == domain and baseline_html:
             cand_norm = _normalize_html(body_text)
-            html_sim = round(difflib.SequenceMatcher(None, baseline_html, cand_norm).ratio() * 100, 1)
+            html_sim = _html_similarity(baseline_html, cand_norm)
         elif try_host == domain:
             html_sim = 50.0 if status_code in (200, 301, 302) else 0.0
         else:
@@ -1818,11 +1871,16 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
             html_sim = max(html_sim, 80.0)
         der = cert_der_used or _get_cert_der(ip, try_host, 443)
         ssl_sim = 0.0
+        san_count = 0
+        shared_hosting_risk = False
         if der:
             parsed = _parse_cert_der(der)
-            if (_cert_matches_host(parsed, (try_host, domain))
-                or (baseline_cert_der and der == baseline_cert_der)):
+            san_count = _cert_san_count(parsed)
+            shared_hosting_risk = san_count > 20
+            if baseline_cert_der and der == baseline_cert_der:
                 ssl_sim = 100.0
+            elif _cert_matches_host(parsed, (try_host, domain)):
+                ssl_sim = 70.0 if shared_hosting_risk else 100.0
             else:
                 ssl_sim = 20.0
         header_sim = 50.0
@@ -1867,6 +1925,16 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
             if baseline_headers.get(vk) and resp_headers.get(vk)==baseline_headers.get(vk):
                 echoes.append("validator_echo"); break
         if fingerprint_paas_from_headers(resp_headers): echoes.append("paas_header_echo")
+        if shared_hosting_risk: echoes.append("shared_hosting")
+        bare_ip_divergence = None
+        if try_host == domain and html_sim >= 50:
+            try:
+                br = http_get(f"http://{_host_url_part(ip)}/", timeout=5, allow_redirects=False)
+                bare_norm = _normalize_html(br.text or "")
+                bare_ip_divergence = _html_similarity(_normalize_html(body_text), bare_norm) < 50
+                if bare_ip_divergence: echoes.append("bare_ip_divergence")
+            except Exception:
+                bare_ip_divergence = None
         does=does_score(echoes, sources)
         score = round(0.45*profile_score + 0.55*does["score"], 1)
         if status_code in (403, 404):
@@ -1890,7 +1958,8 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
         cand = {
             "ip": ip, "reachable": True, "cdn_edge": False, "cdn_name": "",
             "html_sim": html_sim, "ssl_sim": ssl_sim, "header_sim": header_sim,
-            "favicon_match": favicon_match, "score": score,
+            "favicon_match": favicon_match, "score": score, "san_count": san_count,
+            "shared_hosting_risk": shared_hosting_risk, "bare_ip_divergence": bare_ip_divergence,
             "echoes": echoes, "does_probability": does["probability"],
             "does_verdict": does["verdict"], "does_reasons": does["reasons"],
             "classification": classification, "open_ports": [],
@@ -2092,15 +2161,18 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         tasks.append(("Censys", lambda: src_censys(target, args.censys_token)))
     if args.shodan_key:
         tasks.append(("Shodan", lambda: src_shodan(target, args.shodan_key)))
+        if favicon.get("mmh3"):
+            tasks.append(("ShodanFavicon", lambda: src_shodan_favicon(favicon["mmh3"], args.shodan_key)))
     if args.securitytrails_key:
         tasks.append(("SecurityTrails", lambda: src_securitytrails(target, args.securitytrails_key)))
+        tasks.append(("SecurityTrailsHistory", lambda: src_securitytrails_history(target, args.securitytrails_key)))
     if args.js_recon and not strict_passive:
         tasks.append(("JSRecon", lambda: src_js_recon(target, baseline_html_raw)))
 
     for pname, pfunc in plugins:
         tasks.append((f"plugin:{pname}", lambda fn=pfunc: fn(target)))
 
-    ip_only_sources = {"AlienVault", "ViewDNS", "SPF_MX", "Censys", "Shodan"}
+    ip_only_sources = {"AlienVault", "ViewDNS", "SPF_MX", "Censys", "Shodan", "ShodanFavicon", "SecurityTrailsHistory"}
 
     def run_task(name: str, fn: Any):
         try:
@@ -2539,7 +2611,9 @@ def normalize_candidate(raw: Any) -> Optional[Dict[str, Any]]:
         "does_verdict": str(raw.get("does_verdict") or ""),
         "does_reasons": _as_str_list(raw.get("does_reasons")),
         "cdn_evidence": str(raw.get("cdn_evidence") or ""),
-        "asn_unknown": bool(raw.get("asn_unknown")),
+        "asn_unknown": bool(raw.get("asn_unknown")), "san_count": int(_as_float(raw.get("san_count"))),
+        "shared_hosting_risk": bool(raw.get("shared_hosting_risk")),
+        "bare_ip_divergence": raw.get("bare_ip_divergence") if isinstance(raw.get("bare_ip_divergence"), bool) else None,
         "verification_status": str(raw.get("verification_status") or ""),
         "rejection_reason": str(raw.get("rejection_reason") or ""),
         "diagnostics": [d for d in (raw.get("diagnostics") or []) if isinstance(d, dict)][:10] if isinstance(raw.get("diagnostics"), list) else [],

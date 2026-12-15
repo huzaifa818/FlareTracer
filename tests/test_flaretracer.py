@@ -751,3 +751,28 @@ def test_passive_asn_failure_retention_and_offline_paas(monkeypatch):
     assert isinstance(jc["216.24.57.1"]["does_reasons"], list)
     assert ft.fingerprint_paas_prefix("216.24.57.1") == "Render"
     assert ft.fingerprint_paas_prefix("203.0.113.10") == ""
+
+
+def test_favicon_and_history_sources(monkeypatch):
+    seen = {}
+    class Resp:
+        status_code = 200
+        def __init__(self, payload): self._p = payload
+        def json(self): return self._p
+    def fake_get(url, params=None, headers=None, timeout=0):
+        seen[url] = params
+        if "shodan" in url:
+            return Resp({"matches": [{"ip_str": "93.184.216.35"}]})
+        return Resp({"records": [{"values": [{"ip": "93.184.216.36"}]}]})
+    monkeypatch.setattr(ft, "http_get", fake_get)
+    assert ft.src_shodan_favicon("-12345", "k") == ["93.184.216.35"]
+    assert seen["https://api.shodan.io/shodan/host/search"]["query"] == "http.favicon.hash:-12345"
+    assert ft.src_securitytrails_history("example.com", "k") == ["93.184.216.36"]
+    assert ft.src_shodan_favicon("bad", "k") == []
+
+
+def test_html_similarity_and_san_count():
+    assert ft._html_similarity("alpha beta gamma", "alpha beta gamma") == 100.0
+    assert ft._html_similarity("alpha beta", "delta epsilon") < 50
+    assert ft._cert_san_count({"san": "DNS:a.com, DNS:b.com"}) == 2
+    assert ft.does_score(["bare_ip_divergence"], [])["probability"] > ft.does_score([], [])["probability"]
