@@ -754,6 +754,58 @@ def test_passive_asn_failure_retention_and_offline_paas(monkeypatch):
     assert ft.fingerprint_paas_prefix("203.0.113.10") == ""
 
 
+def test_active_paas_candidate_1003_fields_consistent(monkeypatch):
+    # wormgpt.live regression: Render candidate (URLScanFavicon) whose
+    # direct probe returns Cloudflare 1003 was retained in potential
+    # list with score 23.1 but is_cdn=True, does_probability=0.0 and a
+    # CDN rejection reason. Retained PaaS fields must agree.
+    monkeypatch.setattr(ft, "resolve_records", lambda target: [
+        {"host": target, "ip": "203.0.113.5", "type": "A"}])
+    class Resp:
+        status_code = 200
+        headers = {"server": "cloudflare", "cf-ray": "x"}
+        text = "<html>worm</html>"
+    monkeypatch.setattr(ft, "http_get", lambda *a, **k: Resp())
+    monkeypatch.setattr(ft, "get_favicon_hashes_from_url",
+        lambda url: {"sha256": "a" * 64, "mmh3": "1", "md5": "b" * 32})
+    for name in ("src_crtsh","src_certspotter","src_anubisdb","src_rapiddns",
+                 "src_hackertarget","src_alienvault","src_viewdns","src_urlscan",
+                 "src_wayback","src_spf_mx","src_subdomaincenter",
+                 "src_threatminer","src_commoncrawl"):
+        monkeypatch.setattr(ft, name, lambda target: ([], []))
+    monkeypatch.setattr(ft, "src_urlscan_favicon",
+        lambda sha, target: ([target], ["216.24.57.1"]))
+    monkeypatch.setattr(ft, "resolve_bulk", lambda names, workers=8: [
+        {"host": "wormgpt.live", "ip": "203.0.113.5", "type": "A"}])
+    monkeypatch.setattr(ft, "asn_lookup",
+        lambda ip: "AS397273 Render" if ip == "216.24.57.1" else "AS13335 Cloudflare")
+    monkeypatch.setattr(ft, "https_get_sni", lambda ip, host, path="/", timeout=6.0:
+        (403, {"server": "cloudflare", "cf-ray": "x"},
+         b"error code: 1003 direct ip access not allowed", None))
+    monkeypatch.setattr(ft, "_get_cert_der", lambda *a, **k: None)
+    monkeypatch.setattr(ft, "check_history_and_save", lambda *a, **k: [])
+    args = types.SimpleNamespace(active=True, strict_passive=False,
+        dnsdumpster_key="", censys_token="", shodan_key="",
+        securitytrails_key="", js_recon=False, resolve_subdomains=False,
+        wordlist="", workers=2, asn=True, shodan_internetdb=False,
+        ports=False, profile="balanced", scan_neighbors=False, no_cache=True)
+    profile = {"html": .4, "ssl": .3, "header": .1, "favicon": .2,
+               "confirm": 85, "potential": 50}
+    rep = ft.scan_domain("wormgpt.live", [], args, profile, [])
+    render = {c["ip"]: c for c in rep.candidates}["216.24.57.1"]
+    assert render["paas_provider"] == "Render"
+    assert render["is_cdn"] is False and render["is_cf"] is False
+    assert render["cdn_name"] == "" and render["cdn_edge"] is False
+    assert render["classification"] == "PAAS_CANDIDATE"
+    assert render["verification_status"] == "PAAS_CANDIDATE"
+    assert render["score"] == 23.1
+    assert render["does_probability"] == 0.231
+    assert render["does_verdict"] == "UNLIKELY" and render["does_reasons"]
+    assert "1003" not in render["rejection_reason"]
+    assert "retained as PaaS candidate" in render["rejection_reason"]
+    assert "216.24.57.1" in {c["ip"] for c in rep.potential_origins}
+
+
 def test_favicon_and_history_sources(monkeypatch):
     seen = {}
     class Resp:

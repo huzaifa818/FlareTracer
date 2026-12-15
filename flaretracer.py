@@ -2467,12 +2467,36 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             for k, val in keep.items():
                 if not c.get(k) and val:
                     c[k] = val
-            if c.get("paas_provider") and not v.get("cdn_edge"):
+            if c.get("paas_provider"):
+                # ASN/prefix ownership is authoritative for a PaaS
+                # candidate. A CDN block/header on the direct probe
+                # (e.g. Cloudflare 1003, wormgpt.live Render lead) means
+                # the PaaS app sits behind that CDN / direct access is
+                # blocked; it does not turn the PaaS IP into a CDN edge.
+                # Retain it with consistent fields instead of leaving
+                # is_cdn=True, does_probability=0.0 and a CDN rejection
+                # reason on a potential-origin entry.
                 c["is_cdn"] = False
+                c["is_cf"] = False
+                c["cdn_name"] = ""
                 if not c.get("edge_type"):
                     c["edge_type"] = "PAAS_EDGE" if cdn_detected else "PAAS_CANDIDATE"
+                if v.get("cdn_edge"):
+                    c["cdn_edge"] = False
+                    c["classification"] = c["edge_type"]
+                    c["verification_status"] = c["edge_type"]
+                    c["rejection_reason"] = (
+                        "Direct probe returned CDN block/header evidence; "
+                        "retained as PaaS candidate on ASN/prefix ownership, "
+                        "manual verification required")
+                    d = does_score(
+                        ["internetdb_hostname"] if c.get("internetdb_hostname_match") else [],
+                        c.get("sources"))
+                    c["does_probability"] = d["probability"]
+                    c["does_verdict"] = d["verdict"]
+                    c["does_reasons"] = d["reasons"]
             # BUG FIX: Sync is_cdn if active verification detected CDN headers
-            if v.get("cdn_edge"):
+            elif v.get("cdn_edge"):
                 c["is_cdn"] = True
                 c["is_cf"] = "cloudflare" in (v.get("cdn_name") or "").lower()
             return c
@@ -2487,9 +2511,21 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                 if not cls.startswith("CDN"):
                     c["classification"] = f"CDN_EDGE ({c['cdn_name'] or 'Unknown CDN'})"
             if c.get("edge_type") in ("PAAS_EDGE","PAAS_ORIGIN","PAAS_CANDIDATE") and cls != "CONFIRMED_ORIGIN":
+                # Retained PaaS lead: fields must agree (not a CDN edge,
+                # no stale CDN rejection, DOES score present).
+                c["is_cdn"]=False; c["is_cf"]=False; c["cdn_name"]=""
                 c["classification"]=c["edge_type"]
                 c["verification_status"]=c["edge_type"]
                 c["score"]=max(float(c.get("score") or 0.0), passive_score(c.get("sources")))
+                if not c.get("does_probability"):
+                    d=does_score(["internetdb_hostname"] if c.get("internetdb_hostname_match") else [], c.get("sources"))
+                    c["does_probability"]=d["probability"]; c["does_verdict"]=d["verdict"]; c["does_reasons"]=d["reasons"]
+                if "direct-IP block" in (c.get("rejection_reason") or "") or \
+                        (c.get("rejection_reason") or "").startswith("CDN header evidence"):
+                    c["rejection_reason"] = (
+                        "Direct probe returned CDN block/header evidence; "
+                        "retained as PaaS candidate on ASN/prefix ownership, "
+                        "manual verification required")
                 potential_origins.append(c)
             elif cls == "DIRECT_TARGET_ORIGIN":
                 potential_origins.append(c)
