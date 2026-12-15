@@ -794,6 +794,19 @@ def passive_score(sources) -> float:
     return min(75.0, does_score([], sources)["score"])
 
 _PAAS_ASNS={"397273":"Render","14340":"Heroku","40509":"Fly.io"}
+# Offline PaaS prefix snapshot, used ONLY when ASN lookup fails so a
+# passive/strict-passive run does not filter a known PaaS origin as
+# CDN_EDGE. Render AS397273 announced prefixes (snapshot 2026-12-15);
+# prefixes can change, so this is retention evidence, not confirmation.
+_PAAS_PREFIXES=(("216.24.57.0/24","Render"),("74.220.56.0/24","Render"))
+def fingerprint_paas_prefix(ip: str) -> str:
+    try: addr=ipaddress.ip_address(ip)
+    except ValueError: return ""
+    for cidr,name in _PAAS_PREFIXES:
+        try:
+            if addr in ipaddress.ip_network(cidr): return name
+        except ValueError: continue
+    return ""
 def _asn_number(asn: str) -> str:
     m=re.search(r"(?:^|\bAS)(\d{1,10})\b",(asn or ""),re.I)
     return m.group(1) if m else ""
@@ -2227,6 +2240,10 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             cdn_evidence = cdn_evidence or "cloudflare_asn"
         asn_unknown = asn in ("skipped", "UNKNOWN", "")
         paas_provider = fingerprint_asn_paas(asn) if not asn_unknown else ""
+        paas_offline = False
+        if asn_unknown and not cf_range and not paas_provider:
+            paas_provider = fingerprint_paas_prefix(ip)
+            paas_offline = bool(paas_provider)
         edge_type = ""
         if paas_provider and not cf_range:
             # Classification by ASN/prefix ownership, not baseline headers:
@@ -2235,7 +2252,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             is_cdn = False; cdn_name = ""
             edge_type = "PAAS_EDGE" if (ip in target_ips and cdn_detected) else \
                         ("PAAS_ORIGIN" if ip in target_ips else "PAAS_CANDIDATE")
-            cdn_evidence = f"paas_asn:{paas_provider}"
+            cdn_evidence = f"paas_prefix_offline:{paas_provider}" if paas_offline else f"paas_asn:{paas_provider}"
         elif ip in target_ips and cdn_detected:
             is_cdn = True
             cdn_name = cdn_type or "CDN"
@@ -2380,6 +2397,25 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                     c["score"] = passive_score(c.get("sources"))
                     d=does_score([], c.get("sources"))
                     c["does_probability"]=d["probability"]; c["does_verdict"]=d["verdict"]; c["does_reasons"]=d["reasons"]
+                _hosts = c.get("dns_hosts") or []
+                c["curl_cmd"] = _format_curl_cmd(_hosts[0] if _hosts else target, c["ip"])
+                potential_origins.append(c)
+            elif c.get("asn_unknown") and c.get("cdn_evidence") == "target_behind_cdn":
+                # Passive ASN-failure retention: ASN lookup failed and the
+                # only CDN evidence is "target behind CDN". This may be a
+                # PaaS/other origin (wormgpt.co class) or an unpublished
+                # CDN edge, so retain as an unverified candidate for manual
+                # verification instead of silently filtering it. is_cdn is
+                # cleared because CDN ownership was never established.
+                c["is_cdn"] = False
+                c["classification"] = "potential_origin_candidate"
+                c["verification_status"] = "ASN_UNKNOWN_RETAINED"
+                c["rejection_reason"] = ("ASN lookup failed; retained on passive "
+                    "evidence only, manual verification required (may still "
+                    "be an unpublished CDN edge)")
+                c["score"] = passive_score(c.get("sources"))
+                d=does_score([], c.get("sources"))
+                c["does_probability"]=d["probability"]; c["does_verdict"]=d["verdict"]; c["does_reasons"]=d["reasons"]
                 _hosts = c.get("dns_hosts") or []
                 c["curl_cmd"] = _format_curl_cmd(_hosts[0] if _hosts else target, c["ip"])
                 potential_origins.append(c)

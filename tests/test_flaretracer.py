@@ -696,4 +696,58 @@ def test_json_report_paas_fields():
     c = data["candidates"][0]
     assert c["paas_provider"] == "Render" and c["edge_type"] == "PAAS_EDGE"
     assert c["asn_unknown"] is True and c["does_verdict"] == "CANDIDATE"
+    assert c["does_probability"] == 0.5
+    assert c["does_reasons"] == ["paas_header_echo:+0.80"]
+    assert c["is_cdn"] is False
     assert data["potential_origins"][0]["edge_type"] == "PAAS_EDGE"
+
+
+def test_passive_asn_failure_retention_and_offline_paas(monkeypatch):
+    # Passive (no --active) + ASN lookup failure: known Render prefix is
+    # retained PAAS_EDGE via offline table; an unknown target IP behind
+    # Cloudflare is retained unverified, never silently CDN_FILTERED.
+    monkeypatch.setattr(ft, "resolve_records", lambda target: [
+        {"host": target, "ip": "216.24.57.1", "type": "A"},
+        {"host": target, "ip": "203.0.113.10", "type": "A"}])
+    class Resp:
+        headers = {"server": "cloudflare", "cf-ray": "x"}
+        text = "<html>worm</html>"
+    monkeypatch.setattr(ft, "http_get", lambda *a, **k: Resp())
+    monkeypatch.setattr(ft, "get_favicon_hashes_from_url", lambda url: {})
+    for name in ("src_crtsh","src_certspotter","src_anubisdb","src_rapiddns",
+                 "src_hackertarget","src_alienvault","src_viewdns","src_urlscan",
+                 "src_wayback","src_spf_mx","src_subdomaincenter"):
+        monkeypatch.setattr(ft, name, lambda target: ([], []))
+    monkeypatch.setattr(ft, "resolve_bulk", lambda names, workers=8: [
+        {"host": "wormgpt.co", "ip": "216.24.57.1", "type": "A"},
+        {"host": "wormgpt.co", "ip": "203.0.113.10", "type": "A"}])
+    monkeypatch.setattr(ft, "asn_lookup", lambda ip: "UNKNOWN")
+    monkeypatch.setattr(ft, "check_history_and_save", lambda *a, **k: [])
+    args = types.SimpleNamespace(active=False, strict_passive=False,
+        dnsdumpster_key="", censys_token="", shodan_key="",
+        securitytrails_key="", js_recon=False, resolve_subdomains=False,
+        wordlist="", workers=2, asn=True, shodan_internetdb=False,
+        ports=False, profile="balanced", scan_neighbors=False, no_cache=True)
+    profile = {"html": .4, "ssl": .3, "header": .1, "favicon": .2,
+               "confirm": 85, "potential": 50}
+    rep = ft.scan_domain("wormgpt.co", [], args, profile, [])
+    by_ip = {c["ip"]: c for c in rep.candidates}
+    render = by_ip["216.24.57.1"]
+    assert render["is_cdn"] is False
+    assert render["paas_provider"] == "Render"
+    assert render["edge_type"] == "PAAS_EDGE"
+    assert render["classification"] == "PAAS_EDGE"
+    assert render["cdn_evidence"] == "paas_prefix_offline:Render"
+    unknown = by_ip["203.0.113.10"]
+    assert unknown["is_cdn"] is False
+    assert unknown["verification_status"] == "ASN_UNKNOWN_RETAINED"
+    assert unknown["classification"] == "potential_origin_candidate"
+    potential_ips = {c["ip"] for c in rep.potential_origins}
+    assert {"216.24.57.1", "203.0.113.10"} <= potential_ips
+    data = json.loads(json.dumps(ft.report_to_dict(rep)))
+    jc = {c["ip"]: c for c in data["candidates"]}
+    assert jc["216.24.57.1"]["is_cdn"] is False
+    assert "does_probability" in jc["216.24.57.1"]
+    assert isinstance(jc["216.24.57.1"]["does_reasons"], list)
+    assert ft.fingerprint_paas_prefix("216.24.57.1") == "Render"
+    assert ft.fingerprint_paas_prefix("203.0.113.10") == ""
