@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -384,11 +385,23 @@ def test_main_tor_active_refused(capsys):
 
 
 def test_configure_tor_uses_socks5h(monkeypatch):
+    # PySocks is only needed for --tor, so mock it: this test must pass
+    # whether or not the optional package is installed in the environment.
+    monkeypatch.setitem(sys.modules, "socks", types.ModuleType("socks"))
     monkeypatch.setattr(ft.socket, "create_connection",
                         lambda *a, **kw: type("S", (), {"close": lambda self: None})())
     monkeypatch.setattr(ft, "_build_session", lambda proxies=None: object())
     assert ft.configure_tor() is True
     assert ft._PROXIES["https"].startswith("socks5h://")
+
+
+def test_configure_tor_without_pysocks_returns_false(monkeypatch):
+    # None in sys.modules makes `import socks` raise ImportError,
+    # simulating an environment without PySocks installed.
+    monkeypatch.setitem(sys.modules, "socks", None)
+    assert ft.configure_tor() is False
+    assert ft._TOR_MODE is False
+    assert ft._PROXIES is None
 
 
 # --- secret leakage -----------------------------------------------------------
