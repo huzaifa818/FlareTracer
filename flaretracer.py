@@ -663,6 +663,12 @@ def fingerprint_cdn_from_headers(headers: Dict[str, str]) -> Tuple[bool, str]:
     via = h.get("via", "")
     cookie = str(h.get("set-cookie", ""))
     hdr_blob = " ".join(f"{k}:{v}" for k, v in h.items())
+    # PaaS origin markers are NOT CDN evidence. A Render/Heroku/Fly app
+    # behind Cloudflare is the origin (PAAS_EDGE); serving directly it is
+    # PAAS_ORIGIN. Only the CDN's own address space/headers make CDN_EDGE.
+    paas_hdr = fingerprint_paas_from_headers(h)
+    if paas_hdr and "cf-ray" not in h and "cloudflare" not in srv:
+        return False, f"{paas_hdr} (PaaS)"
     if "lovable" in hdr_blob:
         return True, "Cloudflare Serverless (Lovable)"
     if "x-deployment-id" in h and ("cf-ray" in h or "cloudflare" in srv):
@@ -737,13 +743,67 @@ def _dedupe_label(*parts: str) -> str:
             if item and item.lower() not in [x.lower() for x in seen]: seen.append(item)
     return " | ".join(seen)
 
-_SOURCE_WEIGHTS={"target_dns":30,"dns":25,"SPF_MX":22,"ViewDNS":20,"crt.sh":15,"CertSpotter":15,"URLScan":12,"WaybackCDX":10,"JSRecon":10,"AlienVault":10,"AnubisDB":8,"RapidDNS":8,"HackerTarget":8,"SubdomainCenter":8,"Censys":18,"Shodan":15,"SecurityTrails":18,"DNSDumpster":12}
+_SOURCE_WEIGHTS={"target_dns":1.8,"dns":1.6,"SPF_MX":1.3,"ViewDNS":1.1,"crt.sh":0.9,"CertSpotter":0.9,"URLScan":0.8,"WaybackCDX":0.6,"JSRecon":0.7,"AlienVault":0.6,"AnubisDB":0.5,"RapidDNS":0.5,"HackerTarget":0.5,"SubdomainCenter":0.5,"Censys":1.1,"Shodan":0.9,"SecurityTrails":1.1,"DNSDumpster":0.8}
+# DOES: Differential Origin Echo Scoring. Calibrated log-odds model:
+# prior log-odds -2.2 (most candidates are not the origin); each echo adds
+# its log likelihood-ratio; echoes in the same cluster (network /
+# application / temporal) are correlated, so repeats are discounted
+# (dependence modelling) instead of naively summed. Negative evidence
+# subtracts. CONFIRMED needs agreement across independent clusters.
+_DOES_WEIGHTS={"tls_san_exact":3.2,"validator_echo":2.4,"error_echo":1.8,
+ "header_echo":1.2,"protocol_echo":1.0,"timing_echo":0.9,"favicon_echo":1.6,
+ "html_echo":1.8,"paas_header_echo":0.8,"passive_dns":0.8,"ct_hostname":0.5,
+ "cdn_asn":-4.0,"serverless":-5.0,"unreachable":-0.4,"tls_mismatch":-2.5,
+ "content_mismatch":-2.0,"stale_dns":-1.0,"shared_hosting":-1.2}
+_DOES_CLUSTERS={"tls_san_exact":"network","tls_mismatch":"network",
+ "protocol_echo":"network","timing_echo":"temporal","stale_dns":"temporal",
+ "favicon_echo":"application","error_echo":"application",
+ "content_mismatch":"application","validator_echo":"application",
+ "html_echo":"application","header_echo":"application",
+ "paas_header_echo":"application"}
+def does_score(echoes=None, sources=None) -> Dict[str, Any]:
+    log_odds=-2.2; reasons=[]; seen={}
+    for e in (echoes or []):
+        w=_DOES_WEIGHTS.get(e,0.0)
+        if not w: continue
+        g=_DOES_CLUSTERS.get(e)
+        if g and w>0:
+            n=seen.get(g,0); seen[g]=n+1
+            if n: w*=0.45**n
+        log_odds+=w; reasons.append(f"{e}:{w:+.2f}")
+    src=sorted((_SOURCE_WEIGHTS.get(x,0.4) for x in set(sources or [])),reverse=True)
+    for i,w in enumerate(src):
+        w=w*(0.45**i); log_odds+=w; reasons.append(f"source:{w:+.2f}")
+    prob=1/(1+math.exp(-log_odds))
+    clusters=len([g for g in seen if seen[g]>0])
+    verdict=("CONFIRMED" if prob>=0.9 and clusters>=2 else
+             "STRONG_CANDIDATE" if prob>=0.7 else
+             "CANDIDATE" if prob>=0.35 else "UNLIKELY")
+    return {"probability":round(prob,3),"score":round(prob*100,1),
+            "verdict":verdict,"clusters":clusters,"reasons":reasons}
 def passive_score(sources) -> float:
-    weights=sorted((_SOURCE_WEIGHTS.get(x,6) for x in set(sources or [])), reverse=True)
-    if not weights: return 0.0
-    # diminishing returns for correlated sources, cap below active confirmation
-    return round(min(75.0, weights[0]+sum(w*0.35 for w in weights[1:])),1)
+    if not sources: return 0.0
+    return min(75.0, does_score([], sources)["score"])
 
+_PAAS_ASNS={"397273":"Render","14340":"Heroku","40509":"Fly.io"}
+def fingerprint_asn_paas(asn: str) -> str:
+    a=(asn or "").lower()
+    for num,name in _PAAS_ASNS.items():
+        if re.search(r"(?<!\d)"+num+r"(?!\d)",a): return name
+    if "render" in a: return "Render"
+    if "heroku" in a: return "Heroku"
+    if "fly.io" in a or "flyio" in a: return "Fly.io"
+    if "railway" in a: return "Railway"
+    return ""
+def fingerprint_paas_from_headers(headers) -> str:
+    h={str(k).lower():str(v).lower() for k,v in (headers or {}).items()}
+    if "rndr-id" in h or "x-render-origin-server" in h or "render" in h.get("server",""):
+        return "Render"
+    if "x-heroku" in " ".join(h) or "heroku" in h.get("via",""):
+        return "Heroku"
+    if "fly-request-id" in h or "fly.io" in h.get("server",""):
+        return "Fly.io"
+    return ""
 
 def fingerprint_asn_cdn(asn: str) -> str:
     a = asn.lower()
@@ -763,6 +823,9 @@ def fingerprint_asn_cdn(asn: str) -> str:
         return "Microsoft / Azure"
     if "396982" in a or "google" in a:
         return "Google Cloud"
+    paas=fingerprint_asn_paas(asn)
+    if paas:
+        return f"{paas} (PaaS)"  # PaaS can BE the origin; never CDN-filter by ASN
     if "47583" in a or "hostinger" in a:
         return "Hostinger (provider)"  # provider != CDN edge; hcdn needs header evidence
     return ""
@@ -1634,7 +1697,7 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
                      baseline_favicon: Dict[str, str], check_ports: bool,
                      subdomain_hosts: Optional[List[str]],
                      profile: Dict[str, Any],
-                     target_ips: Set[str], cdn_detected: bool) -> Dict[str, Any]:
+                     target_ips: Set[str], cdn_detected: bool, sources=None) -> Dict[str, Any]:
     if _TOR_MODE:
         _tor_block("Active IP/SNI verification")
         return {"ip": ip, "reachable": False, "cdn_edge": False, "cdn_name": "",
@@ -1761,12 +1824,24 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
                 cand_fav = hash_favicon_bytes(fav_bytes)
                 if cand_fav.get("mmh3") == baseline_favicon.get("mmh3"):
                     favicon_match = True
-        score = (profile.get("html", 0) * html_sim + profile.get("ssl", 0) * ssl_sim
+        profile_score = (profile.get("html", 0) * html_sim + profile.get("ssl", 0) * ssl_sim
                  + profile.get("header", 0) * header_sim
                  + (profile.get("favicon", 0) if favicon_match else 0.0))
+        echoes=[]
+        if ssl_sim>=100: echoes.append("tls_san_exact")
+        elif der: echoes.append("tls_mismatch")
+        if html_sim>=80: echoes.append("html_echo")
+        elif baseline_html and html_sim<20: echoes.append("content_mismatch")
+        if favicon_match: echoes.append("favicon_echo")
+        if header_sim>=66: echoes.append("header_echo")
+        for vk in ("etag","last-modified"):
+            if baseline_headers.get(vk) and resp_headers.get(vk)==baseline_headers.get(vk):
+                echoes.append("validator_echo"); break
+        if fingerprint_paas_from_headers(resp_headers): echoes.append("paas_header_echo")
+        does=does_score(echoes, sources)
+        score = round(0.45*profile_score + 0.55*does["score"], 1)
         if status_code in (403, 404):
             score = min(score, 35.0)
-        score = round(score, 1)
         if ip in target_ips and not cdn_detected:
             score = 100.0
             classification = "DIRECT_TARGET_ORIGIN"
@@ -1787,6 +1862,8 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
             "ip": ip, "reachable": True, "cdn_edge": False, "cdn_name": "",
             "html_sim": html_sim, "ssl_sim": ssl_sim, "header_sim": header_sim,
             "favicon_match": favicon_match, "score": score,
+            "echoes": echoes, "does_probability": does["probability"],
+            "does_verdict": does["verdict"], "does_reasons": does["reasons"],
             "classification": classification, "open_ports": [],
             "verification_status": vstatus, "rejection_reason": reason,
             "diagnostics": diagnostics,
@@ -2127,7 +2204,17 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             is_cdn = True
             cdn_name = asn_cdn
             cdn_evidence = cdn_evidence or "cloudflare_asn"
-        if ip in target_ips and cdn_detected:
+        paas_provider = fingerprint_asn_paas(asn) if asn != "skipped" else ""
+        edge_type = ""
+        if paas_provider and not cf_range and not asn_cdn.startswith("Cloudflare"):
+            # Classification by ASN/prefix ownership, not baseline headers:
+            # a PaaS target IP behind Cloudflare is the origin platform
+            # (PAAS_EDGE), not a Cloudflare edge. Retain as candidate.
+            is_cdn = False; cdn_name = ""
+            edge_type = "PAAS_EDGE" if (ip in target_ips and cdn_detected) else \
+                        ("PAAS_ORIGIN" if ip in target_ips else "PAAS_CANDIDATE")
+            cdn_evidence = f"paas_asn:{paas_provider}"
+        elif ip in target_ips and cdn_detected:
             is_cdn = True
             cdn_name = cdn_type or "CDN"
             cdn_evidence = "target_behind_cdn"
@@ -2142,8 +2229,11 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             "is_cdn": is_cdn,
             "cdn_name": cdn_name,
             "provider": asn_cdn,
+            "paas_provider": paas_provider,
+            "edge_type": edge_type,
+            "classification": edge_type,
             "cdn_evidence": cdn_evidence,
-            "verification_status": "CDN_FILTERED" if is_cdn else "DISCOVERED",
+            "verification_status": "CDN_FILTERED" if is_cdn else (edge_type or "DISCOVERED"),
             "rejection_reason": (f"Filtered before verification: {cdn_evidence} ({cdn_name})" if is_cdn else ""),
             "diagnostics": [],
             "score": 0.0,
@@ -2173,7 +2263,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         def _verify(c: Dict[str, Any]):
             v = active_verify_ip(c["ip"], target, baseline_html, baseline_headers,
                                  baseline_der, favicon, args.ports, c.get("dns_hosts"),
-                                 profile, set(target_ips), cdn_detected)
+                                 profile, set(target_ips), cdn_detected, c.get("sources"))
             c.update(v)
             # BUG FIX: Sync is_cdn if active verification detected CDN headers
             if v.get("cdn_edge"):
@@ -2190,7 +2280,12 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                 c["score"] = 0.0
                 if not cls.startswith("CDN"):
                     c["classification"] = f"CDN_EDGE ({c['cdn_name'] or 'Unknown CDN'})"
-            if cls == "DIRECT_TARGET_ORIGIN":
+            if c.get("edge_type") in ("PAAS_EDGE","PAAS_ORIGIN") and cls != "CONFIRMED_ORIGIN":
+                c["classification"]=c["edge_type"]
+                c["verification_status"]=c["edge_type"]
+                c["score"]=max(float(c.get("score") or 0.0), passive_score(c.get("sources")))
+                potential_origins.append(c)
+            elif cls == "DIRECT_TARGET_ORIGIN":
                 potential_origins.append(c)
             elif cls == "CONFIRMED_ORIGIN":
                 verified_origins.append(c)
@@ -2204,6 +2299,8 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                 # TLS/SNI check instead of dropping it in active mode.
                 c["score"] = max(float(c.get("score") or 0.0),
                                  passive_score(c.get("sources")))
+                d=does_score(["unreachable"] if cls=="UNREACHABLE" else [], c.get("sources"))
+                c["does_probability"]=d["probability"]; c["does_verdict"]=d["verdict"]; c["does_reasons"]=d["reasons"]
                 if cls == "UNREACHABLE":
                     c["verification_status"] = "UNREACHABLE_BLOCKED"
                     c["rejection_reason"] = (
@@ -2234,12 +2331,20 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
     else:
         for c in candidates:
             if not c["is_cdn"]:
-                if c["ip"] in target_ips and not cdn_detected:
+                if c.get("edge_type") in ("PAAS_EDGE","PAAS_ORIGIN"):
+                    c["classification"] = c["edge_type"]
+                    c["verification_status"] = c["edge_type"]
+                    c["score"] = 100.0 if c["edge_type"]=="PAAS_ORIGIN" else passive_score(c.get("sources"))
+                    d=does_score([], c.get("sources"))
+                    c["does_probability"]=d["probability"]; c["does_verdict"]=d["verdict"]; c["does_reasons"]=d["reasons"]
+                elif c["ip"] in target_ips and not cdn_detected:
                     c["classification"] = "DIRECT_TARGET_ORIGIN"
                     c["score"] = 100.0
                 else:
                     c["classification"] = "potential_origin_candidate"
                     c["score"] = passive_score(c.get("sources"))
+                    d=does_score([], c.get("sources"))
+                    c["does_probability"]=d["probability"]; c["does_verdict"]=d["verdict"]; c["does_reasons"]=d["reasons"]
                 _hosts = c.get("dns_hosts") or []
                 c["curl_cmd"] = _format_curl_cmd(_hosts[0] if _hosts else target, c["ip"])
                 potential_origins.append(c)
@@ -2356,6 +2461,12 @@ def normalize_candidate(raw: Any) -> Optional[Dict[str, Any]]:
         "shodan_ports": shodan_ports,
         "shodan_hostnames": _as_str_list(raw.get("shodan_hostnames")),
         "provider": str(raw.get("provider") or ""),
+        "paas_provider": str(raw.get("paas_provider") or ""),
+        "edge_type": str(raw.get("edge_type") or ""),
+        "echoes": _as_str_list(raw.get("echoes")),
+        "does_probability": _as_float(raw.get("does_probability")),
+        "does_verdict": str(raw.get("does_verdict") or ""),
+        "does_reasons": _as_str_list(raw.get("does_reasons")),
         "cdn_evidence": str(raw.get("cdn_evidence") or ""),
         "verification_status": str(raw.get("verification_status") or ""),
         "rejection_reason": str(raw.get("rejection_reason") or ""),

@@ -613,3 +613,28 @@ def test_serverless_detection():
     assert is_cdn and "Serverless" in name
     is_cdn, name = ft.fingerprint_cdn_from_headers({"server": "cloudflare", "cf-ray": "x"})
     assert is_cdn and name == "Cloudflare"
+
+
+def test_paas_render_not_cdn_edge():
+    # wormgpt.co regression: Render ASN behind Cloudflare is PAAS_EDGE,
+    # never CDN_EDGE (Cloudflare) by baseline-header override.
+    assert ft.fingerprint_asn_paas("AS397273 Render") == "Render"
+    assert ft.fingerprint_asn_cdn("AS397273 Render") == "Render (PaaS)"
+    assert ft.fingerprint_paas_from_headers({"rndr-id": "x"}) == "Render"
+    is_cdn, name = ft.fingerprint_cdn_from_headers({"rndr-id": "x", "server": "cloudflare", "cf-ray": "y"})
+    assert is_cdn and name == "Cloudflare"  # baseline front door still CF
+    is_cdn, name = ft.fingerprint_cdn_from_headers({"rndr-id": "x"})
+    assert not is_cdn and "Render" in name
+
+def test_does_calibrated_scoring():
+    strong = ft.does_score(["tls_san_exact","validator_echo","favicon_echo"], ["dns","crt.sh"])
+    assert strong["verdict"] == "CONFIRMED" and strong["probability"] >= 0.9
+    weak = ft.does_score(["passive_dns"], ["AnubisDB"])
+    assert weak["verdict"] == "UNLIKELY"
+    cdn = ft.does_score(["cdn_asn","serverless"], ["dns"])
+    assert cdn["probability"] < 0.05
+    # correlated application echoes discounted vs independent clusters
+    corr = ft.does_score(["html_echo","favicon_echo","validator_echo"], [])
+    indep = ft.does_score(["tls_san_exact","html_echo","timing_echo"], [])
+    assert indep["probability"] > corr["probability"]
+    assert ft.passive_score(["dns"]) > ft.passive_score(["AnubisDB"])

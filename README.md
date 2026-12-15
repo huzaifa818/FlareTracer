@@ -480,3 +480,6 @@ MIT. See [LICENSE](LICENSE).
 ## Author
 
 Muhammad Huzaifa Khan ([@huzaifa818](https://github.com/huzaifa818)), cybersecurity researcher, CEH, VAPT / penetration tester.
+
+
+> **PaaS classification (v5.1.1):** Render/Heroku/Fly.io ASN or header markers (`rndr-id`, `x-render-origin-server`) are classified `PAAS_EDGE` when fronted by a CDN and `PAAS_ORIGIN` when serving directly, never `CDN_EDGE` by baseline-header override. Candidate scoring uses DOES (Differential Origin Echo Scoring): calibrated log-odds over independent echo clusters with dependence discounts and negative evidence; see `does_probability`/`does_reasons` in reports.
