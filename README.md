@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.svg" alt="FlareTracer logo" width="140">
+
 # FlareTracer
 
 ### Passive-First Cloudflare Origin Discovery
