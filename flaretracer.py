@@ -1,42 +1,31 @@
 #!/usr/bin/env python3
 """
-FlareTracer v5.0.2 - Cloudflare Origin Discovery Suite.
-Combines FlareTracer + CloudKill + Unwaf + WafW00f.
+FlareTracer v4.3.2 — Universal Cloudflare Origin Discovery, Multi-CDN/WAF & SNI Active Verification
 Author: huzaifa818 | License: MIT
 Repository: https://github.com/huzaifa818/FlareTracer
 
-Authorized security testing only: only assess domains you own or have
-written permission to test.
-
-API keys and other secrets are read from environment variables only
-(SHODAN_KEY, CENSYS_TOKEN, SECURITYTRAILS_KEY, DNSDUMPSTER_KEY,
-FLARETRACER_SIGN_KEY, FLARETRACER_WEBHOOK_URL). There are deliberately
-no command-line flags for secret values, because flags leak into shell
-history and process listings.
-
---help, --version, --update and --self-test work with no third-party
-packages installed. Scanning needs the packages in requirements.txt.
+Optional API keys are read from environment variables only
+(SHODAN_KEY, CENSYS_TOKEN, SECURITYTRAILS_KEY); there are deliberately
+no command-line key flags, because flag values leak into shell history
+and process listings. ``--help``, ``--version`` and ``--update`` work
+without any third-party dependencies installed.
 """
 from __future__ import annotations
 
 import argparse
 import atexit
-import base64
 import concurrent.futures as cf
 import csv
 import datetime as dt
 import difflib
-import gzip
 import hashlib
 import html
 import io
 import ipaddress
 import json
-import math
 import os
 import random
 import re
-import secrets as _secrets
 import signal
 import socket
 import sqlite3
@@ -48,71 +37,78 @@ import tempfile
 import threading
 import time
 import traceback
-import urllib.error
-import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-# Third-party packages are imported defensively so that --help, --version,
-# --update and --self-test work before requirements are installed.
+# Third-party dependencies are imported defensively so that --help,
+# --version, --update and --self-test work before requirements are
+# installed. Scanning checks for them in main() and fails with guidance.
+_MISSING_DEPS: List[str] = []
 try:
     import dns.exception
     import dns.resolver
 except ImportError:  # pragma: no cover - exercised without dependencies
     dns = None  # type: ignore[assignment]
-
+    _MISSING_DEPS.append("dnspython")
 try:
     import requests
-    import urllib3
     from requests.adapters import HTTPAdapter
-    from urllib3.util.retry import Retry
 except ImportError:  # pragma: no cover - exercised without dependencies
     requests = None  # type: ignore[assignment]
-    urllib3 = None  # type: ignore[assignment]
     HTTPAdapter = None  # type: ignore[assignment,misc]
+    _MISSING_DEPS.append("requests")
+try:
+    import urllib3
+    from urllib3.util.retry import Retry
+except ImportError:  # pragma: no cover - exercised without dependencies
+    urllib3 = None  # type: ignore[assignment]
     Retry = None  # type: ignore[assignment,misc]
-
+    _MISSING_DEPS.append("urllib3")
 try:
     from rich.console import Console
     from rich.markup import escape
     from rich.panel import Panel
     from rich.progress import Progress, SpinnerColumn, TextColumn
     from rich.table import Table
-except ImportError:  # pragma: no cover - plain fallback without rich
+except ImportError:  # rich is optional at runtime: plain output fallback
     Console = Panel = Progress = SpinnerColumn = TextColumn = Table = None  # type: ignore[assignment,misc]
 
     def escape(text: Any) -> str:  # type: ignore[no-redef]
-        return str(text)
+        return str(text).replace("[", r"\[")
+
 
 if urllib3 is not None:
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "5.0.2"
+VERSION = "4.3.2"
 GITHUB_REPO = "huzaifa818/FlareTracer"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
+RELEASES_URL = f"{GITHUB_URL}/releases"
 CF_ASN = "AS13335"
 DEFAULT_THREADS = 20
 HTTP_TIMEOUT = 10
 RATE_LIMIT_DELAY = 0.12
 
-# Bounded work: a huge provider answer must not make a run crawl.
-MAX_TARGETS = 25
-MAX_PROVIDER_NAMES = 2000
-MAX_PROVIDER_IPS = 2000
-MAX_HOSTNAMES = 2000
-MAX_CANDIDATE_IPS = 2000
-MAX_NEIGHBORS = 256
-MAX_WORDLIST_ENTRIES = 1500
-MAX_WORKERS = 30
-MAX_BATCH_CONCURRENCY = 5
-MAX_PLUGINS = 20
-CF_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+CACHE_DIR = Path(
+    os.environ.get("FLARETRACER_CACHE")
+    or os.environ.get("FLARETRACE_CACHE")  # legacy name, still honoured
+    or Path.home() / ".cache" / "flaretracer"
+)
 
-CACHE_DIR = Path(os.environ.get("FLARETRACER_CACHE")
-                 or os.environ.get("FLARETRACE_CACHE")
-                 or Path.home() / ".cache" / "flaretracer")
+
+def _ensure_cache_dir() -> None:
+    """Create the cache directory on first use, not at import time.
+
+    Creating it at import made even --help/--version crash on a
+    read-only home directory.
+    """
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
 CF_RANGES_CACHE = CACHE_DIR / "cf-ranges.txt"
 HISTORY_DB = CACHE_DIR / "history.db"
 ASN_CACHE_FILE = CACHE_DIR / "asn_cache.json"
@@ -139,7 +135,6 @@ download docs doc wiki git jenkins ci cd build deploy devops vpn remote proxy ga
 firewall db database mysql postgres redis monitor monitoring status stats metrics backup
 backups bak old new v1 v2 v3 beta alpha internal intranet corp corporate office dns ns1 ns2
 mx mx1 smtp1 web web1 web2 host server host1 mobile m api1 api2 cp order bot
-origin direct-connect mail smtp ftp sftp cpanel webmail
 """.split()
 
 USER_AGENTS = [
@@ -151,20 +146,7 @@ USER_AGENTS = [
 MAIL_PROVIDERS = ("google.com", "googlemail.com", "zoho.com", "outlook.com", "microsoft.com",
                   "yahoo.com", "protonmail.ch", "proton.me", "icloud.com", "gmail.com")
 
-PROFILES: Dict[str, Dict[str, Any]] = {
-    "researcher": {"html": 0.55, "ssl": 0.25, "header": 0.10, "favicon": 10.0,
-                   "confirm": 70, "potential": 40, "max_neighbors": 64},
-    "pentester": {"html": 0.50, "ssl": 0.30, "header": 0.10, "favicon": 10.0,
-                  "confirm": 65, "potential": 35, "max_neighbors": 128},
-    "bugbounty": {"html": 0.50, "ssl": 0.25, "header": 0.10, "favicon": 15.0,
-                  "confirm": 70, "potential": 45, "max_neighbors": 256},
-    "enterprise": {"html": 0.60, "ssl": 0.25, "header": 0.15, "favicon": 0.0,
-                   "confirm": 75, "potential": 50, "max_neighbors": 64},
-    "automation": {"html": 0.45, "ssl": 0.25, "header": 0.10, "favicon": 20.0,
-                   "confirm": 65, "potential": 40, "max_neighbors": 32},
-}
-
-BANNER = r"""
+BANNER = rf"""
   ______ _                 _______
  |  ____| |               |__   __|
  | |__  | | __ _ _ __ ___    | |_ __ __ _  ___ ___ _ __
@@ -172,7 +154,7 @@ BANNER = r"""
  | |    | | (_| | | |  __/   | | | | (_| | (_|  __/ |
  |_|    |_|\__,_|_|  \___|   |_|_|  \__,_|\___\___|_|
 
-        v5.0.2  |  Passive-First Origin Discovery  |  by huzaifa818
+        v{VERSION}  |  Universal Multi-CDN + SNI + Chunked Fix  |  by huzaifa818
 """
 
 try:
@@ -181,100 +163,67 @@ try:
 except Exception:
     pass
 
-_DEBUG = False
-_QUIET = False
-_STEALTH = False
-_CI = False
-_NO_COLOR = bool(os.environ.get("NO_COLOR"))
-_DIAG_TO_STDERR = False
-_TOR_MODE = False
-_PROXIES: Optional[Dict[str, str]] = None
-_SECRET_VALUES: Set[str] = set()
-_SECRET_ENV_VARS = ("SHODAN_KEY", "CENSYS_TOKEN", "SECURITYTRAILS_KEY",
-                    "DNSDUMPSTER_KEY", "FLARETRACER_SIGN_KEY",
-                    "FLARETRACER_WEBHOOK_URL")
+_RICH_TAG_RE = re.compile(r"\[/?[a-zA-Z][^\]]*\]")
 
 
 class _PlainConsole:
-    """Minimal rich-free / plain console: strips markup, honours stream."""
+    """Dependency-free, colour-free stand-in for rich's Console.
 
-    def __init__(self, stderr: bool = False, no_color: bool = True):
-        self._stderr = stderr
-        self.no_color = no_color
+    Used with --no-color / NO_COLOR, or when rich is not installed.
+    Rich markup tags are stripped so output stays plain text.
+    """
 
-    def print(self, *args: Any, **_kw: Any) -> None:
+    def __init__(self, stream: Any = None) -> None:
+        self._stream = stream
+
+    def print(self, *args: Any, **_kwargs: Any) -> None:
         text = " ".join(str(a) for a in args)
-        text = re.sub(r"\[/?[a-zA-Z0-9_ #]+\]", "", text)
-        print(text, file=sys.stderr if self._stderr else sys.stdout)
+        text = _RICH_TAG_RE.sub("", text).replace(r"\[", "[")
+        print(text, file=self._stream or sys.stdout)
 
-    def rule(self, title: str = "", **_kw: Any) -> None:
-        clean = re.sub(r"\[/?[a-zA-Z0-9_ #]+\]", "", str(title))
-        print(f"--- {clean} ---", file=sys.stderr if self._stderr else sys.stdout)
-
-
-def _make_console(stderr: bool = False, no_color: bool = False):
-    if Console is not None:
-        return Console(stderr=stderr, no_color=no_color or _NO_COLOR,
-                       highlight=False)
-    return _PlainConsole(stderr=stderr)
+    def rule(self, title: str = "", **_kwargs: Any) -> None:
+        text = _RICH_TAG_RE.sub("", str(title)).replace(r"\[", "[")
+        print(f"--- {text} ---" if text else "---",
+              file=self._stream or sys.stdout)
 
 
-console = _make_console()
+class _NullProgress:
+    """No-op replacement for rich Progress in plain mode."""
+
+    def __enter__(self) -> "_NullProgress":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        return None
+
+    def add_task(self, *_args: Any, **_kwargs: Any) -> int:
+        return 0
+
+    def remove_task(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
 
 
-def _configure_console(stderr: bool = False, no_color: bool = False) -> None:
-    """Route diagnostics to stderr for machine-readable stdout; plain mode."""
-    global console, _DIAG_TO_STDERR, _NO_COLOR
-    _DIAG_TO_STDERR = stderr
-    _NO_COLOR = no_color or bool(os.environ.get("NO_COLOR"))
-    console = _make_console(stderr=stderr, no_color=_NO_COLOR)
+_PLAIN = Console is None or bool(os.environ.get("NO_COLOR"))
+# ``console`` is for the report itself (stdout). ``diag_console`` carries
+# progress/log lines on stderr so machine-readable reports on stdout
+# (JSON/SARIF/CSV/Markdown/HTML) are never corrupted by diagnostics.
+console: Any = _PlainConsole() if _PLAIN else Console()
+diag_console: Any = (_PlainConsole(sys.stderr) if _PLAIN
+                     else Console(stderr=True))
 
 
-def _register_secret(value: Optional[str]) -> None:
-    if value and len(str(value)) >= 4:
-        _SECRET_VALUES.add(str(value))
+def set_no_color(no_color: bool) -> None:
+    """Switch to plain, colour-free output (--no-color / NO_COLOR)."""
+    global _PLAIN, console, diag_console
+    if no_color or Console is None:
+        _PLAIN = True
+        console = _PlainConsole()
+        diag_console = _PlainConsole(sys.stderr)
 
 
-def _redact(text: Any) -> str:
-    """Remove secret values / auth material from anything we print."""
-    out = str(text)
-    secrets_known = set(_SECRET_VALUES)
-    for var in _SECRET_ENV_VARS:
-        val = os.environ.get(var)
-        if val and len(val) >= 4:
-            secrets_known.add(val)
-    for val in sorted(secrets_known, key=len, reverse=True):
-        out = out.replace(val, "[REDACTED]")
-        if "://" in val:
-            tail = val.split("://", 1)[1]
-            if len(tail) >= 8:
-                out = out.replace(tail, "[REDACTED]")
-    out = re.sub(r"(?i)(authorization|api[-_]?key|apikey|x-api-key|token|"
-                 r"password|secret)(\s*[:=]\s*)(?:bearer\s+)?[^\s,;\]}\']+",
-                 r"\1\2[REDACTED]", out)
-    out = re.sub(r"(?i)([?&](?:key|token|api[-_]?key|access_token|auth)=)[^&\s]+",
-                 r"\1[REDACTED]", out)
-    out = re.sub(r"https://hooks\.slack\.com/[^\s\]}\']+", "[REDACTED-WEBHOOK]", out)
-    out = re.sub(r"https://(?:discord\.com|discordapp\.com)/api/webhooks/[^\s\]}\']+",
-                 "[REDACTED-WEBHOOK]", out)
-    return out
-
-
-def _safe_url(url: str, params: Optional[Dict[str, Any]] = None) -> str:
-    """URL safe for debug logs: secret query values removed."""
-    try:
-        parts = urllib.parse.urlsplit(str(url))
-        query = [(k, "[REDACTED]" if re.search(r"(?i)key|token|auth|secret|password", k) else v)
-                 for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)]
-        safe = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path,
-                                        urllib.parse.urlencode(query), ""))
-    except Exception:
-        safe = str(url)
-    if params:
-        shown = {k: ("[REDACTED]" if re.search(r"(?i)key|token|auth|secret|password", str(k)) else v)
-                 for k, v in params.items()}
-        safe = f"{safe} params={shown}"
-    return _redact(safe)
+_DEBUG = False
+_QUIET = False
+_STEALTH = False
 
 
 def _ts() -> str:
@@ -287,44 +236,44 @@ def _fmt(m: Any) -> str:
 
 def info(msg: str) -> None:
     if not _QUIET:
-        console.print(f"[dim]{_ts()}[/dim] [cyan]{_fmt(_redact(msg))}[/cyan]")
+        diag_console.print(f"[dim]{_ts()}[/dim] [cyan]{_fmt(msg)}[/cyan]")
 
 
 def success(msg: str) -> None:
     if not _QUIET:
-        console.print(f"[dim]{_ts()}[/dim] [bold green]✓[/bold green] {_fmt(_redact(msg))}")
+        diag_console.print(f"[dim]{_ts()}[/dim] [bold green]✓[/bold green] {_fmt(msg)}")
 
 
 def warn(msg: str) -> None:
     if not _QUIET:
-        console.print(f"[dim]{_ts()}[/dim] [bold yellow]![/bold yellow] {_fmt(_redact(msg))}")
+        diag_console.print(f"[dim]{_ts()}[/dim] [bold yellow]![/bold yellow] {_fmt(msg)}")
 
 
 def error(msg: str) -> None:
-    console.print(f"[dim]{_ts()}[/dim] [bold red]✗[/bold red] {_fmt(_redact(msg))}")
+    diag_console.print(f"[dim]{_ts()}[/dim] [bold red]✗[/bold red] {_fmt(msg)}")
 
 
 def debug(msg: str) -> None:
     if _DEBUG:
-        console.print(f"[dim]{_ts()} [DEBUG] {_fmt(_redact(msg))}[/dim]")
+        diag_console.print(f"[dim]{_ts()} [DEBUG] {_fmt(msg)}[/dim]")
 
 
 def debug_exc(exc: BaseException, ctx: str = "") -> None:
     if not _DEBUG:
         return
     tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    console.print(f"[dim]{_ts()} [TRACE:{_fmt(_redact(ctx))}] {_fmt(_redact(tb))}[/dim]")
+    diag_console.print(f"[dim]{_ts()} [TRACE:{_fmt(ctx)}] {_fmt(tb)}[/dim]")
 
 
 def section(title: str) -> None:
-    if not _QUIET and not _CI:
-        console.rule(f"[bold blue]{_fmt(_redact(title))}[/bold blue]")
+    if not _QUIET:
+        diag_console.rule(f"[bold blue]{_fmt(title)}[/bold blue]")
 
 
 _rate_lock = threading.Lock()
 _last_req_time = 0.0
 _ssl_verify = True
-_session: Any = None
+_session: Optional[requests.Session] = None
 
 
 def _rate_wait() -> None:
@@ -338,23 +287,19 @@ def _rate_wait() -> None:
         _last_req_time = time.monotonic()
 
 
-def _build_session(proxies: Optional[Dict[str, str]] = None):
-    if requests is None:
-        raise RuntimeError("Missing dependency 'requests'. Install with: "
-                           "pip install -r requirements.txt")
+def _build_session(proxies: Optional[Dict[str, str]] = None) -> requests.Session:
     s = requests.Session()
     retry = Retry(total=2, connect=2, read=2, status=0, backoff_factor=0.5,
                   allowed_methods=["GET", "POST", "HEAD"], raise_on_status=False)
     s.mount("http://", HTTPAdapter(max_retries=retry))
     s.mount("https://", HTTPAdapter(max_retries=retry))
     s.headers.update({"Accept": "application/json, text/html, */*"})
-    effective = proxies if proxies is not None else _PROXIES
-    if effective:
-        s.proxies.update(effective)
+    if proxies:
+        s.proxies.update(proxies)
     return s
 
 
-def _get_session():
+def _get_session() -> requests.Session:
     global _session
     if _session is None:
         _session = _build_session()
@@ -375,24 +320,17 @@ atexit.register(_close_session)
 
 
 def set_ssl_verify(verify: bool) -> None:
-    global _ssl_verify
+    global _ssl_verify, _session
     _ssl_verify = verify
-    if not verify and urllib3 is not None:
+    if not verify:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-    _close_session()  # rebuilt lazily, preserving any Tor proxies
+    _close_session()
 
 
 def configure_tor(host: str = "127.0.0.1", port: int = 9050) -> bool:
-    """Route web requests through Tor SOCKS5 with remote DNS (socks5h).
-
-    Direct-socket features (SNI-to-IP, port checks, neighbour scan) and
-    local DNS resolution cannot go through Tor, so they are disabled /
-    refused in Tor mode instead of leaking. DNS lookups use DNS-over-HTTPS
-    through the Tor session.
-    """
-    global _session, _TOR_MODE, _PROXIES
+    global _session
     try:
-        import socks  # noqa: F401
+        import socks  # noqa
     except ImportError:
         error("[Tor] PySocks missing. Run: pip install PySocks")
         return False
@@ -401,30 +339,18 @@ def configure_tor(host: str = "127.0.0.1", port: int = 9050) -> bool:
     except OSError:
         error(f"[Tor] No SOCKS proxy on {host}:{port}")
         return False
-    _PROXIES = {"http": f"socks5h://{host}:{port}",
-                "https": f"socks5h://{host}:{port}"}
-    _TOR_MODE = True
     _close_session()
-    _session = _build_session(proxies=_PROXIES)
+    _session = _build_session(proxies={"http": f"socks5h://{host}:{port}", "https": f"socks5h://{host}:{port}"})
     return True
-
-
-_tor_warned: Set[str] = set()
-
-
-def _tor_block(feature: str) -> None:
-    """Warn once that a direct-socket feature is disabled in Tor mode."""
-    if feature not in _tor_warned:
-        _tor_warned.add(feature)
-        warn(f"[Tor] {feature} is disabled in Tor mode: it would need a "
-             "direct socket / local DNS and would leak outside Tor.")
 
 
 def http_get(url: str, params: Optional[Dict[str, Any]] = None,
              headers: Optional[Dict[str, str]] = None,
-             timeout: int = HTTP_TIMEOUT, allow_redirects: bool = True):
+             timeout: int = HTTP_TIMEOUT, allow_redirects: bool = True) -> requests.Response:
     _rate_wait()
-    debug(f"GET {_safe_url(url, params)}")
+    # Never log parameter values: the Shodan key travels as a query
+    # parameter and must not end up in debug output or log files.
+    debug(f"GET {url}" + (f" params={sorted(params)}" if params else ""))
     h = {"User-Agent": random.choice(USER_AGENTS) if _STEALTH else USER_AGENTS[0]}
     if headers:
         h.update(headers)
@@ -434,9 +360,9 @@ def http_get(url: str, params: Optional[Dict[str, Any]] = None,
 
 def http_post(url: str, json_body: Optional[Any] = None,
               headers: Optional[Dict[str, str]] = None,
-              timeout: int = HTTP_TIMEOUT):
+              timeout: int = HTTP_TIMEOUT) -> requests.Response:
     _rate_wait()
-    debug(f"POST {_safe_url(url)}")
+    debug(f"POST {url}")
     h = {"User-Agent": random.choice(USER_AGENTS) if _STEALTH else USER_AGENTS[0]}
     if headers:
         h.update(headers)
@@ -487,58 +413,29 @@ def is_public_ip(ip: str) -> bool:
     )
 
 
-_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
 
 
-def _valid_hostname(name: str) -> bool:
-    return (0 < len(name) <= 253 and "." in name
-            and all(_LABEL_RE.fullmatch(lbl) for lbl in name.split(".")))
-
-
-def clean_names(raw: Any, domain: str,
-                limit: Optional[int] = MAX_PROVIDER_NAMES) -> List[str]:
-    """In-scope, syntactically valid hostnames only, deterministically capped.
-
-    Non-string items and bogus names (spaces, markup, path tricks, bad
-    labels) are dropped, so provider/plugin output cannot inject names.
-    """
+def clean_names(raw: List[str], domain: str) -> List[str]:
     out: Set[str] = set()
-    if isinstance(raw, (str, bytes)) or raw is None:
-        return []
-    try:
-        items = list(raw)
-    except TypeError:
-        return []
-    for item in items:
-        if not isinstance(item, str):
-            continue
-        n = strip_wildcard(item)
-        if n and _valid_hostname(n) and is_subdomain_of(n, domain):
+    for item in raw:
+        n = strip_wildcard(str(item))
+        # Passive sources are untrusted input: only accept well-formed
+        # hostnames. This also blocks CR/LF header injection when a
+        # discovered name is later used as a Host/SNI value.
+        if (n and len(n) <= 253 and is_subdomain_of(n, domain)
+                and all(_HOST_LABEL_RE.fullmatch(lbl) for lbl in n.split("."))):
             out.add(n)
-    names = sorted(out)
-    if limit is not None:
-        names = names[:max(0, limit)]
-    return names
+    return sorted(out)
 
 
-def clean_ips(raw: Any, limit: Optional[int] = MAX_PROVIDER_IPS) -> List[str]:
+def clean_ips(raw: List[str]) -> List[str]:
     out: Set[str] = set()
-    if isinstance(raw, (str, bytes)) or raw is None:
-        return []
-    try:
-        items = list(raw)
-    except TypeError:
-        return []
-    for item in items:
-        if not isinstance(item, str):
-            continue
-        ip = item.strip()
+    for item in raw:
+        ip = str(item).strip()
         if is_public_ip(ip):
             out.add(ip)
-    ips = sorted(out)
-    if limit is not None:
-        ips = ips[:max(0, limit)]
-    return ips
+    return sorted(out)
 
 
 def mmh3_hash32(data: bytes, seed: int = 0) -> int:
@@ -594,18 +491,17 @@ def _decode_chunked(data: bytes) -> bytes:
         except ValueError:
             break
         pos = line_end + 2
-        if size == 0:
+        if size <= 0:
             break
         out.extend(data[pos:pos + size])
+        if len(out) > 1048576:
+            break
         pos += size + 2
     return bytes(out)
 
 
 def https_get_sni(ip: str, domain: str, path: str = "/",
                   timeout: float = 6.0) -> Optional[Tuple[int, Dict[str, str], bytes, Optional[bytes]]]:
-    if _TOR_MODE:
-        _tor_block("Direct IP/SNI verification")
-        return None
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -649,7 +545,9 @@ def https_get_sni(ip: str, domain: str, path: str = "/",
             body = _decode_chunked(body)
         if hdrs.get("content-encoding", "").lower() == "gzip":
             try:
-                body = gzip.decompress(body)
+                # Cap decompressed size: a small gzip body must not be
+                # able to expand into unbounded memory.
+                body = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(body, 1048576)
             except Exception:
                 pass
         return status, hdrs, body, cert_der
@@ -658,7 +556,7 @@ def https_get_sni(ip: str, domain: str, path: str = "/",
 
 
 def fingerprint_cdn_from_headers(headers: Dict[str, str]) -> Tuple[bool, str]:
-    h = {str(k).lower(): str(v).lower() for k, v in (headers or {}).items()}
+    h = {k.lower(): v.lower() for k, v in headers.items()}
     srv = h.get("server", "")
     via = h.get("via", "")
     cookie = str(h.get("set-cookie", ""))
@@ -743,34 +641,8 @@ def active_waf_probe(target: str) -> str:
     return ""
 
 
+_cf_networks: Optional[List[ipaddress._BaseNetwork]] = None
 _cf_lock = threading.Lock()
-
-
-def _valid_cidrs(raw: Any) -> List[str]:
-    out: List[str] = []
-    seen: Set[str] = set()
-    if isinstance(raw, (str, bytes)) or raw is None:
-        return out
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        cidr = item.strip()
-        try:
-            net = ipaddress.ip_network(cidr, strict=False)
-        except ValueError:
-            continue
-        canon = str(net)
-        if canon not in seen:
-            seen.add(canon)
-            out.append(canon)
-    return out
-
-
-def _ensure_cache_dir() -> None:
-    try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
 
 
 def _download_cf_ranges() -> List[str]:
@@ -779,14 +651,12 @@ def _download_cf_ranges() -> List[str]:
         r = http_get(CF_API_URL, timeout=15)
         if r.status_code == 200:
             data = r.json()
-            if isinstance(data, dict) and data.get("success"):
-                res = data.get("result") or {}
-                if isinstance(res, dict):
-                    ranges.extend(res.get("ipv4_cidrs") or [])
-                    ranges.extend(res.get("ipv6_cidrs") or [])
+            if data.get("success"):
+                res = data.get("result", {})
+                ranges.extend(res.get("ipv4_cidrs", []))
+                ranges.extend(res.get("ipv6_cidrs", []))
     except Exception as exc:
         debug_exc(exc, "cf-api")
-    ranges = _valid_cidrs(ranges)
     if not ranges:
         for url in (CF_V4_URL, CF_V6_URL):
             try:
@@ -795,95 +665,74 @@ def _download_cf_ranges() -> List[str]:
                     ranges.extend(l.strip() for l in r.text.splitlines() if l.strip())
             except Exception as exc:
                 debug_exc(exc, f"cf-fetch {url}")
-        ranges = _valid_cidrs(ranges)
-    if ranges:
+    # Only cache/return syntactically valid CIDRs: a broken or hostile
+    # response must not poison the on-disk cache.
+    valid: List[str] = []
+    for entry in ranges:
         try:
-            _ensure_cache_dir()
-            tmp = CF_RANGES_CACHE.with_suffix(".tmp")
-            tmp.write_text("\n".join(ranges) + "\n", encoding="utf-8")
-            tmp.replace(CF_RANGES_CACHE)
+            valid.append(str(ipaddress.ip_network(entry.strip(), strict=False)))
+        except ValueError:
+            continue
+    if valid:
+        _ensure_cache_dir()
+        try:
+            CF_RANGES_CACHE.write_text("\n".join(valid) + "\n", encoding="utf-8")
         except OSError:
             pass
-        return ranges
+        return valid
     return []
 
 
-def _read_cf_cache() -> List[str]:
-    """Valid CIDRs from cache; corrupt lines are dropped, never trusted."""
+def load_cf_ranges(force_update: bool = False) -> List[str]:
+    global _cf_networks
+    if force_update:
+        _cf_networks = None  # refreshed ranges must replace the cached networks
+    if force_update or not CF_RANGES_CACHE.exists():
+        warn("Updating Cloudflare IP ranges...")
+        fresh = _download_cf_ranges()
+        if fresh:
+            success(f"Saved {len(fresh)} Cloudflare CIDRs.")
+            return fresh
+        warn("Using built-in fallback Cloudflare ranges.")
+        return list(CF_RANGES_FALLBACK)
     try:
-        lines = CF_RANGES_CACHE.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except OSError:
-        return []
-    return _valid_cidrs([l.strip() for l in lines if l.strip()])
-
-
-def load_cf_ranges(force_update: bool = False,
-                   max_age_seconds: float = CF_CACHE_TTL_SECONDS,
-                   now: Optional[float] = None) -> List[str]:
-    """Cloudflare ranges with a 7-day TTL: stale/corrupt caches refresh.
-
-    A failed refresh falls back to a still-valid stale cache (with a
-    warning), then to the built-in ranges - never silently stale forever,
-    because every run past the TTL retries the download.
-    """
-    cached = _read_cf_cache()
-    age: Optional[float] = None
-    try:
-        age = max(0.0, (time.time() if now is None else now)
-                  - CF_RANGES_CACHE.stat().st_mtime)
+        raw = [l.strip() for l in CF_RANGES_CACHE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        valid = []
+        for entry in raw:
+            try:
+                valid.append(str(ipaddress.ip_network(entry, strict=False)))
+            except ValueError:
+                continue
+        if valid:
+            return valid
     except OSError:
         pass
-    fresh = bool(cached and age is not None and age <= max_age_seconds)
-    if cached and fresh and not force_update:
-        return cached
-    warn("Updating Cloudflare IP ranges...")
-    downloaded = _download_cf_ranges()
-    if downloaded:
-        success(f"Saved {len(downloaded)} Cloudflare CIDRs.")
-        return downloaded
-    if cached:
-        warn("Cloudflare range download failed - using the existing cache "
-             f"({int(age or 0)}s old); will retry next run.")
-        return cached
-    warn("Using built-in fallback Cloudflare ranges.")
     return list(CF_RANGES_FALLBACK)
 
 
-_cf_networks_cache: Dict[Tuple[str, ...], List[Any]] = {}
-
-
 def is_cf_ip(ip: str, cidrs: List[str]) -> bool:
-    """Check against exactly the CIDR list supplied (cached per list)."""
-    key = tuple(cidrs or [])
-    with _cf_lock:
-        nets = _cf_networks_cache.get(key)
-        if nets is None:
-            nets = []
-            for c in key:
-                try:
-                    nets.append(ipaddress.ip_network(c, strict=False))
-                except ValueError:
-                    continue
-            _cf_networks_cache.clear()
-            _cf_networks_cache[key] = nets
+    global _cf_networks
+    if _cf_networks is None:
+        with _cf_lock:
+            if _cf_networks is None:
+                nets = []
+                for c in cidrs:
+                    try:
+                        nets.append(ipaddress.ip_network(c, strict=False))
+                    except ValueError:
+                        continue
+                _cf_networks = nets
     try:
         addr = ipaddress.ip_address(ip)
-    except (ValueError, TypeError):
+    except ValueError:
         return False
-    return any(addr.version == net.version and addr in net for net in nets)
+    return any(addr.version == net.version and addr in net for net in _cf_networks)
 
 
 _tls = threading.local()
 
 
-def _resolver():
-    if _TOR_MODE:
-        raise RuntimeError("Local DNS resolution is disabled in Tor mode "
-                           "(it would leak outside Tor); DNS-over-HTTPS "
-                           "through Tor is used instead.")
-    if dns is None:
-        raise RuntimeError("Missing dependency 'dnspython'. Install with: "
-                           "pip install -r requirements.txt")
+def _resolver() -> dns.resolver.Resolver:
     r = getattr(_tls, "resolver", None)
     if r is None:
         r = dns.resolver.Resolver(configure=True)
@@ -894,37 +743,9 @@ def _resolver():
     return r
 
 
-def _doh_answers(hostname: str, qtype: str) -> List[str]:
-    """DNS-over-HTTPS through the (Tor) session: no local DNS leak."""
-    try:
-        r = http_get("https://cloudflare-dns.com/dns-query",
-                     params={"name": hostname, "type": qtype},
-                     headers={"Accept": "application/dns-json"}, timeout=15)
-        if r.status_code != 200:
-            return []
-        data = r.json()
-        answers = data.get("Answer") or [] if isinstance(data, dict) else []
-        type_num = {"A": 1, "AAAA": 28, "TXT": 16, "MX": 15}.get(qtype)
-        out = []
-        for ans in answers:
-            if isinstance(ans, dict) and ans.get("type") == type_num:
-                out.append(str(ans.get("data", "")).strip().strip('"'))
-        return [a for a in out if a]
-    except Exception as exc:
-        debug_exc(exc, f"doh {qtype}")
-        return []
-
-
 def resolve_records(hostname: str) -> List[Dict[str, str]]:
     records: List[Dict[str, str]] = []
-    if _TOR_MODE:
-        for qtype in ("A", "AAAA"):
-            for ip in _doh_answers(hostname, qtype):
-                if is_public_ip(ip):
-                    records.append({"host": hostname, "ip": ip, "type": qtype})
-        return records
     r = _resolver()
-    resolver_failures = 0
     for qtype in ("A", "AAAA"):
         try:
             ans = r.resolve(hostname, qtype, raise_on_no_answer=False)
@@ -935,16 +756,7 @@ def resolve_records(hostname: str) -> List[Dict[str, str]]:
                 if is_public_ip(ip):
                     records.append({"host": hostname, "ip": ip, "type": qtype})
         except Exception:
-            resolver_failures += 1
             continue
-    if not records and resolver_failures == 2:
-        # Networks that block direct UDP DNS still allow HTTPS. Use DoH
-        # only after both direct lookups fail, not for ordinary NXDOMAIN
-        # or no-answer results, so wordlist expansion stays bounded.
-        for qtype in ("A", "AAAA"):
-            for ip in _doh_answers(hostname, qtype):
-                if is_public_ip(ip):
-                    records.append({"host": hostname, "ip": ip, "type": qtype})
     return records
 
 
@@ -957,10 +769,8 @@ def resolve_host(hostname: str) -> Optional[str]:
 
 
 def resolve_bulk(hosts: List[str], workers: int = DEFAULT_THREADS) -> List[Dict[str, str]]:
-    hosts = list(dict.fromkeys(hosts or []))[:MAX_HOSTNAMES]
     if not hosts:
         return []
-    workers = max(1, min(int(workers or DEFAULT_THREADS), MAX_WORKERS, len(hosts)))
     out: List[Dict[str, str]] = []
     with cf.ThreadPoolExecutor(max_workers=workers) as ex:
         futures = {ex.submit(resolve_records, h): h for h in hosts}
@@ -973,34 +783,9 @@ def resolve_bulk(hosts: List[str], workers: int = DEFAULT_THREADS) -> List[Dict[
     return out
 
 
-def detect_wildcard(domain: str) -> Set[str]:
-    """Wildcard DNS answers for a random, almost-certainly-nonexistent label."""
-    probe = f"flaretracer-wildcard-{_secrets.token_hex(8)}.{domain}"
-    return {r["ip"] for r in resolve_records(probe)}
-
-
 def has_wildcard(domain: str) -> bool:
-    return bool(detect_wildcard(domain))
-
-
-def filter_wildcard_records(records: List[Dict[str, str]], wildcard_ips: Set[str],
-                            protected_names: Set[str]) -> Tuple[List[Dict[str, str]], List[str]]:
-    """Drop wordlist-only names whose every answer is a wildcard answer.
-
-    Names also found by a provider (protected) are kept: they have
-    independent evidence. Returns (kept_records, filtered_names).
-    """
-    if not wildcard_ips:
-        return list(records), []
-    by_host: Dict[str, List[Dict[str, str]]] = {}
-    for rec in records:
-        by_host.setdefault(rec["host"], []).append(rec)
-    filtered = sorted(
-        host for host, rows in by_host.items()
-        if host not in protected_names
-        and rows and all(row["ip"] in wildcard_ips for row in rows))
-    drop = set(filtered)
-    return [r for r in records if r["host"] not in drop], filtered
+    probe = "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=24))
+    return resolve_host(f"{probe}.{domain}") is not None
 
 
 _asn_cache: Dict[str, str] = {}
@@ -1017,14 +802,14 @@ def _load_asn_cache() -> None:
         if ASN_CACHE_FILE.exists():
             data = json.loads(ASN_CACHE_FILE.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                _asn_cache.update({str(k): str(v) for k, v in data.items()})
+                _asn_cache.update(data)
     except Exception:
         pass
 
 
 def _save_asn_cache() -> None:
+    _ensure_cache_dir()
     try:
-        _ensure_cache_dir()
         with _asn_lock:
             snapshot = dict(_asn_cache)
         ASN_CACHE_FILE.write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
@@ -1034,7 +819,10 @@ def _save_asn_cache() -> None:
 
 def asn_lookup(ip: str) -> str:
     _load_asn_cache()
-    is_v6 = ipaddress.ip_address(ip).version == 6
+    try:
+        is_v6 = ipaddress.ip_address(ip).version == 6
+    except ValueError:
+        return "UNKNOWN"
     with _asn_lock:
         if ip in _asn_cache:
             return _asn_cache[ip]
@@ -1085,46 +873,6 @@ def asn_lookup(ip: str) -> str:
     return "UNKNOWN"
 
 
-def src_subdomaincenter(domain: str) -> List[str]:
-    try:
-        r = http_get(f"https://api.subdomain.center/?domain={domain}", timeout=25)
-        if r.status_code == 200:
-            data = r.json()
-            if isinstance(data, list):
-                return clean_names(data, domain)
-    except Exception as exc:
-        debug_exc(exc, "subdomaincenter")
-    return []
-
-
-def src_dnsdumpster(domain: str, key: str) -> List[str]:
-    if not key:
-        return []
-    _register_secret(key)
-    names: List[str] = []
-    try:
-        r = http_get(f"https://api.dnsdumpster.com/domain/{domain}",
-                     headers={"X-API-Key": key}, timeout=25)
-        if r.status_code == 200:
-            data = r.json()
-            if not isinstance(data, dict):
-                return []
-            for arr in ("a", "cname", "mx", "ns"):
-                for item in data.get(arr, []) or []:
-                    if not isinstance(item, dict):
-                        continue
-                    host = item.get("host", "")
-                    if host:
-                        # BUG FIX: take first token (hostname), not last (IP)
-                        first = str(host).strip().split(" ")[0]
-                        names.append(first)
-            for txt in data.get("txt", []) or []:
-                names.extend(re.findall(r"[a-zA-Z0-9._-]+\." + re.escape(domain), str(txt)))
-    except Exception as exc:
-        debug_exc(exc, "dnsdumpster")
-    return clean_names(names, domain)
-
-
 def src_crtsh(domain: str) -> List[str]:
     names: List[str] = []
     for url in (f"https://crt.sh/?q=%.{domain}&output=json", f"https://crt.sh/?q={domain}&output=json"):
@@ -1164,9 +912,7 @@ def src_certspotter(domain: str) -> List[str]:
         data = r.json()
         if not isinstance(data, list):
             return []
-        names = [n for cert in data if isinstance(cert, dict)
-                 for n in (cert.get("dns_names") or [])
-                 if isinstance(cert.get("dns_names"), list)]
+        names = [n for cert in data if isinstance(cert, dict) for n in (cert.get("dns_names") or [])]
         return clean_names(names, domain)
     except Exception as exc:
         debug_exc(exc, "certspotter")
@@ -1217,8 +963,7 @@ def src_alienvault(domain: str) -> List[str]:
     try:
         r = http_get(f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns", timeout=20)
         if r.status_code == 200:
-            payload = r.json()
-            pdns = payload.get("passive_dns") or [] if isinstance(payload, dict) else []
+            pdns = r.json().get("passive_dns") or []
             return clean_ips([e.get("address", "") for e in pdns if isinstance(e, dict)])
     except Exception as exc:
         debug_exc(exc, "alienvault")
@@ -1241,8 +986,7 @@ def src_urlscan(domain: str) -> List[str]:
         r = http_get("https://urlscan.io/api/v1/search/",
                      params={"q": f"domain:{domain}", "size": 100}, timeout=20)
         if r.status_code == 200:
-            payload = r.json()
-            results = payload.get("results") or [] if isinstance(payload, dict) else []
+            results = r.json().get("results") or []
             names = [(res.get("page") or {}).get("domain", "") for res in results if isinstance(res, dict)]
             return clean_names(names, domain)
     except Exception as exc:
@@ -1275,30 +1019,23 @@ def src_wayback(domain: str) -> List[str]:
 
 def src_spf_mx(domain: str) -> List[str]:
     ips: List[str] = []
-    if _TOR_MODE:
-        txts = _doh_answers(domain, "TXT")
-        mx_hosts = [a.split()[-1].rstrip(".").lower()
-                    for a in _doh_answers(domain, "MX") if a.split()]
-    else:
-        txts, mx_hosts = [], []
-        r = _resolver()
-        try:
-            txts = [txt.to_text() for txt in r.resolve(domain, "TXT")]
-        except Exception:
-            pass
-        try:
-            mx_hosts = [str(mx.exchange).rstrip(".").lower()
-                        for mx in r.resolve(domain, "MX")]
-        except Exception:
-            pass
-    for t in txts:
-        if "v=spf1" in t:
-            ips.extend(re.findall(r"ip4:(\d{1,3}(?:\.\d{1,3}){3})", t))
-            ips.extend(re.findall(r"ip6:([0-9a-fA-F:]+)", t))
-    for mx_host in mx_hosts:
-        if any(mx_host.endswith(p) for p in MAIL_PROVIDERS):
-            continue
-        ips.extend(x["ip"] for x in resolve_records(mx_host))
+    r = _resolver()
+    try:
+        for txt in r.resolve(domain, "TXT"):
+            t = txt.to_text()
+            if "v=spf1" in t:
+                ips.extend(re.findall(r"ip4:(\d{1,3}(?:\.\d{1,3}){3})", t))
+                ips.extend(re.findall(r"ip6:([0-9a-fA-F:]+)", t))
+    except Exception:
+        pass
+    try:
+        for mx in r.resolve(domain, "MX"):
+            mx_host = str(mx.exchange).rstrip(".").lower()
+            if any(mx_host.endswith(p) for p in MAIL_PROVIDERS):
+                continue
+            ips.extend(x["ip"] for x in resolve_records(mx_host))
+    except Exception:
+        pass
     return clean_ips(ips)
 
 
@@ -1308,54 +1045,15 @@ def src_shodan_internetdb(ip: str) -> Dict[str, Any]:
     try:
         r = http_get(f"https://internetdb.shodan.io/{ip}", timeout=8)
         if r.status_code == 200:
-            data = r.json()
-            return data if isinstance(data, dict) else {}
+            return r.json()
     except Exception:
         pass
     return {}
 
 
-def src_js_recon(domain: str, baseline_html: str) -> Tuple[List[str], List[str], List[str]]:
-    """Extracts JS URLs from HTML, fetches them, and returns (names, ips, endpoints)."""
-    names: Set[str] = set()
-    js_ips: Set[str] = set()
-    endpoints: Set[str] = set()
-    js_urls: List[str] = []
-    base = f"https://{domain}"
-    if baseline_html:
-        for m in re.finditer(r"""(?:src|href)=["']([^"']+\.js(?:\?[^"']*)?)["']""", baseline_html, flags=re.I):
-            u = m.group(1)
-            if u.startswith("//"):
-                u = "https:" + u
-            elif u.startswith("/"):
-                u = base + u
-            if domain.lower() in u.lower():
-                js_urls.append(u)
-    for u in js_urls[:8]:
-        try:
-            r = http_get(u, timeout=8)
-            if r.status_code != 200:
-                continue
-            txt = r.text or ""
-            for m in re.finditer(r"https?://[a-zA-Z0-9._/-]+", txt):
-                endpoints.add(m.group(0).split("?")[0][:160])
-            for m in re.finditer(r"[a-zA-Z0-9._-]+\." + re.escape(domain), txt):
-                names.add(m.group(0).lower())
-            for m in re.finditer(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", txt):
-                if is_public_ip(m.group(1)):
-                    js_ips.add(m.group(1))
-            for m in re.finditer(r"['\"](/api/[a-zA-Z0-9._/-]+)['\"]", txt):
-                endpoints.add(m.group(1))
-        except Exception as exc:
-            debug_exc(exc, f"js {u}")
-    return (clean_names(sorted(names), domain), clean_ips(sorted(js_ips)),
-            sorted(e for e in endpoints if e and " " not in e)[:50])
-
-
 def src_censys(domain: str, token: str) -> List[str]:
     if not token:
         return []
-    _register_secret(token)
     ips: List[str] = []
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Type": "application/json"}
     query = f'services.tls.certificates.leaf_data.names: "{domain}"'
@@ -1373,12 +1071,8 @@ def src_censys(domain: str, token: str) -> List[str]:
         if r.status_code != 200:
             break
         data = r.json()
-        if not isinstance(data, dict):
-            break
         for hit in data.get("results", []) or []:
-            if not isinstance(hit, dict):
-                continue
-            ip = (hit.get("host") or {}).get("ip") if isinstance(hit.get("host"), dict) else None
+            ip = (hit.get("host") or {}).get("ip")
             if ip:
                 ips.append(ip)
         page_token = data.get("page_token")
@@ -1390,14 +1084,11 @@ def src_censys(domain: str, token: str) -> List[str]:
 def src_shodan(domain: str, key: str) -> List[str]:
     if not key:
         return []
-    _register_secret(key)
     try:
         r = http_get("https://api.shodan.io/shodan/host/search",
                      params={"key": key, "query": f"ssl.cert.subject.cn:{domain}"}, timeout=25)
         if r.status_code == 200:
-            payload = r.json()
-            matches = payload.get("matches", []) if isinstance(payload, dict) else []
-            return clean_ips([m.get("ip_str", "") for m in matches if isinstance(m, dict)])
+            return clean_ips([m.get("ip_str", "") for m in r.json().get("matches", []) if isinstance(m, dict)])
     except Exception as exc:
         debug_exc(exc, "shodan")
     return []
@@ -1406,107 +1097,15 @@ def src_shodan(domain: str, key: str) -> List[str]:
 def src_securitytrails(domain: str, key: str) -> List[str]:
     if not key:
         return []
-    _register_secret(key)
     try:
         r = http_get(f"https://api.securitytrails.com/v1/domain/{domain}/subdomains",
                      headers={"APIKEY": key}, timeout=25)
         if r.status_code == 200:
-            payload = r.json()
-            subs = payload.get("subdomains", []) if isinstance(payload, dict) else []
-            if not isinstance(subs, list):
-                return []
-            return clean_names([f"{s}.{domain}" for s in subs
-                                if isinstance(s, str) and s], domain)
+            return clean_names(
+                [f"{s}.{domain}" for s in r.json().get("subdomains", []) if s], domain)
     except Exception as exc:
         debug_exc(exc, "securitytrails")
     return []
-
-
-def load_plugins(plugin_dir: Optional[str]) -> List[Any]:
-    plugins: List[Any] = []
-    if not plugin_dir:
-        return plugins
-    p = Path(plugin_dir)
-    if not p.is_dir():
-        warn(f"Plugin dir not found: {plugin_dir}")
-        return plugins
-    for f in sorted(p.glob("*.py"))[:MAX_PLUGINS]:
-        try:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location(f.stem, str(f))
-            if spec is None or spec.loader is None:
-                warn(f"Plugin skipped (cannot load): {f.name}")
-                continue
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            fetch = getattr(mod, "fetch", None)
-            if callable(fetch):
-                safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", f.stem)[:64] or "plugin"
-                plugins.append((safe_name, fetch))
-                info(f"Loaded plugin: {safe_name}")
-            else:
-                warn(f"Plugin skipped (no callable fetch(domain)): {f.name}")
-        except Exception as exc:
-            warn(f"Plugin skipped ({f.name}): {type(exc).__name__}")
-            debug_exc(exc, f"plugin {f.name}")
-    return plugins
-
-
-def _str_list(value: Any) -> Optional[List[str]]:
-    """List of strings only; None if the shape is not a string collection."""
-    if value is None:
-        return []
-    if isinstance(value, (str, bytes, dict)):
-        return None
-    try:
-        items = list(value)
-    except TypeError:
-        return None
-    return [x for x in items if isinstance(x, str)]
-
-
-def validate_plugin_result(result: Any, domain: str) -> Tuple[List[str], List[str], List[str], str]:
-    """Validate plugin output before use: (names, ips, endpoints, note).
-
-    Accepted shapes: None; a list/tuple/set of hostname strings;
-    (names, ips) or (names, ips, endpoints) tuples; or a dict with
-    names/hostnames/subdomains, ips/addresses and/or endpoints lists.
-    Anything else is rejected with a note instead of crashing the scan
-    or injecting bogus names. Names/IPs are cleaned, scoped and capped.
-    """
-    names_raw: Any = []
-    ips_raw: Any = []
-    endpoints_raw: Any = []
-    if result is None:
-        pass
-    elif isinstance(result, dict):
-        names_raw = (result.get("names") or result.get("hostnames")
-                     or result.get("subdomains") or [])
-        ips_raw = result.get("ips") or result.get("addresses") or []
-        endpoints_raw = result.get("endpoints") or []
-    elif isinstance(result, tuple) and len(result) in (2, 3) and all(
-            isinstance(x, (list, tuple, set)) for x in result):
-        names_raw, ips_raw = result[0], result[1]
-        endpoints_raw = result[2] if len(result) == 3 else []
-    elif isinstance(result, (list, set)):
-        names_raw = result
-    else:
-        return [], [], [], f"invalid plugin result type: {type(result).__name__}"
-    names_list = _str_list(names_raw)
-    ips_list = _str_list(ips_raw)
-    endpoints_list = _str_list(endpoints_raw)
-    if names_list is None or ips_list is None or endpoints_list is None:
-        return [], [], [], "invalid plugin result shape (expected lists of strings)"
-    names = clean_names(names_list, domain)
-    ips = clean_ips(ips_list)
-    endpoints = sorted({e.split("?")[0][:500] for e in endpoints_list
-                        if e and " " not in e and not any(ord(c) < 32 for c in e)})[:50]
-    notes = []
-    if len(names_list) > len(names):
-        notes.append("some plugin names dropped (invalid/out of scope/cap)")
-    if len(ips_list) > len(ips):
-        notes.append("some plugin IPs dropped (invalid/non-public/cap)")
-    return names, ips, endpoints, "; ".join(notes)
 
 
 def hash_favicon_bytes(data: bytes) -> Dict[str, str]:
@@ -1537,9 +1136,6 @@ def _normalize_html(text: str) -> str:
 
 
 def _get_cert_der(ip: str, sni_hostname: str, port: int = 443) -> Optional[bytes]:
-    if _TOR_MODE:
-        _tor_block("Direct TLS certificate fetch by IP")
-        return None
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -1577,10 +1173,7 @@ def _format_curl_cmd(domain: str, ip: str) -> str:
     return f"curl -sk --resolve {domain}:443:{ip} https://{domain}/"
 
 
-def _tcp_open(ip: str, port: int, timeout: float = 1.0) -> bool:
-    if _TOR_MODE:
-        _tor_block("Direct port checks")
-        return False
+def _tcp_open(ip: str, port: int, timeout: float = 1.2) -> bool:
     try:
         with socket.create_connection((ip, port), timeout=timeout):
             return True
@@ -1590,29 +1183,24 @@ def _tcp_open(ip: str, port: int, timeout: float = 1.0) -> bool:
 
 def active_verify_ip(ip: str, domain: str, baseline_html: str,
                      baseline_headers: Dict[str, str], baseline_cert_der: Optional[bytes],
-                     baseline_favicon: Dict[str, str], check_ports: bool,
-                     subdomain_hosts: Optional[List[str]],
-                     profile: Dict[str, Any],
-                     target_ips: Set[str], cdn_detected: bool) -> Dict[str, Any]:
-    if _TOR_MODE:
-        _tor_block("Active IP/SNI verification")
-        return {"ip": ip, "reachable": False, "cdn_edge": False, "cdn_name": "",
-                "html_sim": 0.0, "ssl_sim": 0.0, "header_sim": 0.0,
-                "favicon_match": False, "score": 0.0,
-                "classification": "TOR_DISABLED", "open_ports": [],
-                "curl_cmd": _format_curl_cmd(domain, ip), "matched_host": ""}
+                     baseline_favicon: Dict[str, str], check_ports: bool = False,
+                     subdomain_hosts: Optional[List[str]] = None) -> Dict[str, Any]:
     res: Dict[str, Any] = {
         "ip": ip, "reachable": False, "cdn_edge": False, "cdn_name": "",
         "html_sim": 0.0, "ssl_sim": 0.0, "header_sim": 0.0, "favicon_match": False,
         "score": 0.0, "classification": "unreachable", "open_ports": [],
         "curl_cmd": _format_curl_cmd(domain, ip), "matched_host": "",
     }
+
     hosts_to_try: List[str] = [domain]
     if subdomain_hosts:
-        for h in list(subdomain_hosts)[:5]:
+        for h in subdomain_hosts:
             if h and h not in hosts_to_try:
                 hosts_to_try.append(h)
+
     best_result: Optional[Dict[str, Any]] = None
+    cert_der_first: Optional[bytes] = None
+
     for try_host in hosts_to_try:
         status_code = 0
         resp_headers: Dict[str, str] = {}
@@ -1620,6 +1208,7 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
         scheme_used = "https"
         cert_der_used: Optional[bytes] = None
         reachable = False
+
         sni_res = https_get_sni(ip, try_host, "/", timeout=6.0)
         if sni_res is not None:
             status_code, resp_headers, body_bytes, cert_der_used = sni_res
@@ -1640,8 +1229,13 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
                     break
                 except Exception:
                     continue
+
         if not reachable:
             continue
+
+        if cert_der_used and cert_der_first is None:
+            cert_der_first = cert_der_used
+
         body_lower = body_text.lower()
         if "error code: 1003" in body_lower or "direct ip access not allowed" in body_lower:
             res.update({
@@ -1652,6 +1246,7 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
                 "matched_host": try_host,
             })
             return res
+
         is_cdn, cdn_name = fingerprint_cdn_from_headers(resp_headers)
         if is_cdn:
             res.update({
@@ -1661,28 +1256,32 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
                 "matched_host": try_host,
             })
             return res
+
         html_sim = 0.0
         if try_host == domain and baseline_html:
             cand_norm = _normalize_html(body_text)
-            html_sim = round(difflib.SequenceMatcher(None, baseline_html, cand_norm).ratio() * 100, 1)
+            html_sim = difflib.SequenceMatcher(None, baseline_html, cand_norm).ratio() * 100
+            html_sim = round(html_sim, 1)
         elif try_host == domain:
             html_sim = 50.0 if status_code in (200, 301, 302) else 0.0
         else:
+            # Subdomain host responded directly: valid direct host signal
             html_sim = 70.0 if status_code in (200, 301, 302, 401) else 30.0
+
         loc = resp_headers.get("location", "").lower()
         if status_code in (301, 302) and (domain.lower() in loc or try_host.lower() in loc):
             html_sim = max(html_sim, 80.0)
+
         der = cert_der_used or _get_cert_der(ip, try_host, 443)
         ssl_sim = 0.0
         if der:
             parsed = _parse_cert_der(der)
             txt = (parsed["subject"] + " " + parsed["san"]).lower()
-            if (try_host.lower() in txt or domain.lower() in txt
-                or f"*.{domain.lower()}" in txt or f"*.{try_host.lower()}" in txt
-                or (baseline_cert_der and der == baseline_cert_der)):
+            if try_host.lower() in txt or domain.lower() in txt or (baseline_cert_der and der == baseline_cert_der):
                 ssl_sim = 100.0
             else:
                 ssl_sim = 20.0
+
         header_sim = 50.0
         if try_host == domain and baseline_headers:
             matches, total = 0, 0
@@ -1692,6 +1291,7 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
                     if baseline_headers.get(k) == resp_headers.get(k):
                         matches += 1
             header_sim = round((matches / total) * 100, 1) if total else 50.0
+
         favicon_match = False
         if try_host == domain and baseline_favicon:
             fav_bytes = None
@@ -1702,7 +1302,8 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
             if fav_bytes is None:
                 host_url = _host_url_part(ip)
                 try:
-                    fr = http_get(f"http://{host_url}/favicon.ico", headers={"Host": try_host}, timeout=5)
+                    fr = http_get(f"http://{host_url}/favicon.ico", headers={"Host": try_host},
+                                  timeout=5, allow_redirects=False)
                     if fr.status_code == 200 and fr.content:
                         fav_bytes = fr.content
                 except Exception:
@@ -1711,21 +1312,23 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
                 cand_fav = hash_favicon_bytes(fav_bytes)
                 if cand_fav.get("mmh3") == baseline_favicon.get("mmh3"):
                     favicon_match = True
-        score = (profile.get("html", 0) * html_sim + profile.get("ssl", 0) * ssl_sim
-                 + profile.get("header", 0) * header_sim
-                 + (profile.get("favicon", 0) if favicon_match else 0.0))
+
+        score = (0.55 * html_sim + 0.25 * ssl_sim + 0.10 * header_sim
+                 + (10.0 if favicon_match else 0.0))
         if status_code in (403, 404):
             score = min(score, 35.0)
         score = round(score, 1)
-        if ip in target_ips and not cdn_detected:
+
+        if ip in target_ips_global and not cdn_global:
             score = 100.0
             classification = "DIRECT_TARGET_ORIGIN"
-        elif score >= profile.get("confirm", 0):
+        elif score >= 70:
             classification = "CONFIRMED_ORIGIN"
-        elif score >= profile.get("potential", 0):
+        elif score >= 40:
             classification = "POTENTIAL_ORIGIN"
         else:
             classification = "UNLIKELY_ORIGIN"
+
         cand = {
             "ip": ip, "reachable": True, "cdn_edge": False, "cdn_name": "",
             "html_sim": html_sim, "ssl_sim": ssl_sim, "header_sim": header_sim,
@@ -1735,8 +1338,9 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
         }
         if best_result is None or cand["score"] > best_result["score"]:
             best_result = cand
-        if score >= profile.get("confirm", 0):
+        if score >= 70:
             break
+
     if best_result is None:
         return res
     if check_ports:
@@ -1745,88 +1349,42 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
     return best_result
 
 
-def scan_neighbors(domain: str, ips: List[str], profile: Dict[str, Any],
-                   baseline_html: str, baseline_headers: Dict[str, str],
-                   baseline_cert_der: Optional[bytes], baseline_favicon: Dict[str, str],
-                   target_ips: Set[str], cdn_detected: bool,
-                   workers: int = 20) -> List[Dict[str, Any]]:
-    if _TOR_MODE:
-        _tor_block("Neighbour scan")
-        return []
-    per_origin = max(0, min(int(profile.get("max_neighbors", 64) or 64), MAX_NEIGHBORS))
-    neighbors: List[str] = []
-    for ip in ips:
-        try:
-            if ipaddress.ip_address(ip).version != 4:
-                continue
-            net = ipaddress.ip_network(f"{ip}/24", strict=False)
-            for h in list(net.hosts())[:per_origin]:
-                h_str = str(h)
-                if h_str not in ips and h_str not in target_ips:
-                    neighbors.append(h_str)
-        except ValueError:
-            continue
-    neighbors = sorted(set(neighbors))
-    if len(neighbors) > MAX_NEIGHBORS:
-        warn(f"Neighbour scan truncated to {MAX_NEIGHBORS} IPs "
-             f"(was {len(neighbors)}).")
-        neighbors = neighbors[:MAX_NEIGHBORS]
-    if not neighbors:
-        return []
-    info(f"Scanning {len(neighbors)} /24 neighbor IPs...")
-
-    def check(ip: str) -> Optional[Dict[str, Any]]:
-        for port in (443, 80):
-            if not _tcp_open(ip, port, 0.4):
-                continue
-            v = active_verify_ip(ip, domain, baseline_html, baseline_headers,
-                                 baseline_cert_der, baseline_favicon, False,
-                                 None, profile, target_ips, cdn_detected)
-            if isinstance(v, dict) and v.get("reachable") and v.get("classification") in (
-                    "CONFIRMED_ORIGIN", "POTENTIAL_ORIGIN", "DIRECT_TARGET_ORIGIN"):
-                return normalize_candidate(v)
-            break
-        return None
-
-    found: List[Dict[str, Any]] = []
-    workers = max(1, min(int(workers or DEFAULT_THREADS), MAX_WORKERS, len(neighbors)))
-    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
-        for res in ex.map(check, neighbors):
-            if res:
-                found.append(res)
-                if res.get("classification") == "CONFIRMED_ORIGIN":
-                    success(f"🔥 NEIGHBOR ORIGIN: {res['ip']} (Score: {res['score']}%)")
-    return [n for n in (normalize_candidate(x) for x in found) if n]
+target_ips_global: Set[str] = set()
+cdn_global: bool = False
 
 
 def init_db() -> None:
     _ensure_cache_dir()
     conn = sqlite3.connect(HISTORY_DB)
-    conn.execute("""CREATE TABLE IF NOT EXISTS scans (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT, timestamp TEXT, ips_json TEXT, origins_json TEXT)""")
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute("""CREATE TABLE IF NOT EXISTS scans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT, timestamp TEXT, ips_json TEXT, origins_json TEXT)""")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def check_history_and_save(target: str, ips: List[str], origins: List[str], save: bool = True) -> List[str]:
     init_db()
     conn = sqlite3.connect(HISTORY_DB)
-    cur = conn.cursor()
-    cur.execute("SELECT origins_json FROM scans WHERE target=? ORDER BY id DESC LIMIT 1", (target,))
-    row = cur.fetchone()
-    new_origins: List[str] = []
-    if row:
-        try:
-            old = set(json.loads(row[0] or "[]"))
-        except (ValueError, TypeError):
-            old = set()
-        new_origins = sorted(set(origins) - old)
-    if save:
-        cur.execute("INSERT INTO scans(target, timestamp, ips_json, origins_json) VALUES (?,?,?,?)",
-                    (target, dt.datetime.now(dt.timezone.utc).isoformat(), json.dumps(ips), json.dumps(origins)))
-        conn.commit()
-    conn.close()
-    return new_origins
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT origins_json FROM scans WHERE target=? ORDER BY id DESC LIMIT 1", (target,))
+        row = cur.fetchone()
+        new_origins: List[str] = []
+        if row:
+            try:
+                old = set(json.loads(row[0] or "[]"))
+            except (ValueError, TypeError):
+                old = set()  # corrupt history row must not crash the scan
+            new_origins = sorted(set(origins) - old)
+        if save:
+            cur.execute("INSERT INTO scans(target, timestamp, ips_json, origins_json) VALUES (?,?,?,?)",
+                        (target, dt.datetime.now(dt.timezone.utc).isoformat(), json.dumps(ips), json.dumps(origins)))
+            conn.commit()
+        return new_origins
+    finally:
+        conn.close()
 
 
 @dataclass
@@ -1838,8 +1396,6 @@ class ScanReport:
     cdn_type: str
     waf_notes: str
     favicon: Dict[str, str]
-    js_endpoints: List[str]
-    neighbor_ips: List[Dict[str, Any]]
     source_status: Dict[str, Dict[str, str]]
     resolved_subdomains: List[Dict[str, str]]
     candidates: List[Dict[str, Any]]
@@ -1848,8 +1404,8 @@ class ScanReport:
     new_origins_alert: List[str]
 
 
-def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
-                profile: Dict[str, Any], plugins: List[Any]) -> ScanReport:
+def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace) -> ScanReport:
+    global target_ips_global, cdn_global
     section(f"Scanning: {target}")
     target_records = resolve_records(target)
     target_ips = sorted({r["ip"] for r in target_records})
@@ -1858,7 +1414,6 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
 
     baseline_headers: Dict[str, str] = {}
     baseline_html = ""
-    baseline_html_raw = ""
     cdn_detected, cdn_type = False, ""
     server_note = ""
 
@@ -1866,8 +1421,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         try:
             base_r = http_get(f"{scheme}://{target}/", timeout=10)
             baseline_headers = {k.lower(): v.lower() for k, v in base_r.headers.items()}
-            baseline_html_raw = base_r.text or ""
-            baseline_html = _normalize_html(baseline_html_raw)
+            baseline_html = _normalize_html(base_r.text)
             cdn_detected, cdn_type = fingerprint_cdn_from_headers(dict(base_r.headers))
             server_note = cdn_type
             break
@@ -1877,13 +1431,13 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
     if not cdn_detected and any(is_cf_ip(ip, cidrs) for ip in target_ips):
         cdn_detected, cdn_type = True, "Cloudflare (CIDR)"
 
-    active = bool(getattr(args, "active", False)) and not _TOR_MODE
-    if getattr(args, "active", False) and _TOR_MODE:
-        _tor_block("Active verification (--active)")
-    if active:
+    if args.active:
         waf_active = active_waf_probe(target)
         if waf_active:
             server_note = (server_note + " | " if server_note and server_note != waf_active else "") + waf_active
+
+    target_ips_global = set(target_ips)
+    cdn_global = cdn_detected
 
     info(f"{target} -> {', '.join(target_ips)} | CDN/WAF: {cdn_type or server_note or 'None detected'}")
 
@@ -1895,7 +1449,6 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
     source_ips: Dict[str, Set[str]] = {}
     name_sources: Dict[str, Set[str]] = {}
     source_status: Dict[str, Dict[str, str]] = {}
-    js_endpoints: List[str] = []
 
     tasks: List[Tuple[str, Any]] = [
         ("crt.sh", lambda: src_crtsh(target)),
@@ -1908,125 +1461,58 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         ("URLScan", lambda: src_urlscan(target)),
         ("WaybackCDX", lambda: src_wayback(target)),
         ("SPF_MX", lambda: src_spf_mx(target)),
-        ("SubdomainCenter", lambda: src_subdomaincenter(target)),
     ]
-    if args.dnsdumpster_key:
-        tasks.append(("DNSDumpster", lambda: src_dnsdumpster(target, args.dnsdumpster_key)))
-    else:
-        source_status["DNSDumpster"] = {"status": "no key", "names": "0", "ips": "0"}
     if args.censys_token:
         tasks.append(("Censys", lambda: src_censys(target, args.censys_token)))
     if args.shodan_key:
         tasks.append(("Shodan", lambda: src_shodan(target, args.shodan_key)))
     if args.securitytrails_key:
         tasks.append(("SecurityTrails", lambda: src_securitytrails(target, args.securitytrails_key)))
-    if args.js_recon:
-        tasks.append(("JSRecon", lambda: src_js_recon(target, baseline_html_raw)))
-
-    for pname, pfunc in plugins:
-        tasks.append((f"plugin:{pname}", lambda fn=pfunc: fn(target)))
-
-    ip_only_sources = {"AlienVault", "ViewDNS", "SPF_MX", "Censys", "Shodan"}
 
     def run_task(name: str, fn: Any):
         try:
             res = fn()
-            note = ""
-            if name.startswith("plugin:"):
-                found_names, found_ips, endpoints, note = validate_plugin_result(res, target)
-                status = "ok" + (f" ({note})" if note else "")
-                return name, found_names, found_ips, status, endpoints
-            if name == "JSRecon":
-                found_names, found_ips, endpoints, note = validate_plugin_result(
-                    res if isinstance(res, tuple) else ([], [], []), target)
-                return name, found_names, found_ips, "ok", endpoints
             if isinstance(res, tuple) and len(res) == 2:
-                raw_names, raw_ips = res
-            elif name in ip_only_sources:
-                raw_names, raw_ips = [], res
-            else:
-                raw_names, raw_ips = res, []
-            names_list = _str_list(raw_names)
-            ips_list = _str_list(raw_ips)
-            if names_list is None or ips_list is None:
-                return name, [], [], "error:invalid result shape", []
-            found_names = clean_names(names_list, target)
-            found_ips = clean_ips(ips_list)
-            status = "ok"
-            if len(names_list) > MAX_PROVIDER_NAMES or len(ips_list) > MAX_PROVIDER_IPS:
-                status += (f" (truncated to {MAX_PROVIDER_NAMES} names / "
-                           f"{MAX_PROVIDER_IPS} IPs)")
-            return name, found_names, found_ips, status, []
+                return name, res[0], res[1], "ok"
+            if name in ("AlienVault", "ViewDNS", "SPF_MX", "Censys", "Shodan"):
+                return name, [], res, "ok"
+            return name, res, [], "ok"
         except Exception as e:
-            return name, [], [], f"error:{type(e).__name__}", []
+            return name, [], [], f"error:{type(e).__name__}"
 
-    progress_cm = (Progress(SpinnerColumn(), TextColumn("{task.description}"),
-                            transient=True, console=console)
-                   if Progress is not None else _NullProgress())
-    with progress_cm as prog:
+    progress_ctx: Any = (
+        _NullProgress() if _PLAIN or Progress is None
+        else Progress(SpinnerColumn(), TextColumn("{task.description}"), transient=True, console=diag_console)
+    )
+    with progress_ctx as prog:
         t = prog.add_task("[cyan]Querying passive sources...", total=None)
         with cf.ThreadPoolExecutor(max_workers=6) as ex:
             futs = [ex.submit(run_task, n, fn) for n, fn in tasks]
             for fut in cf.as_completed(futs):
-                src, found_names, found_ips, status, extra_ep = fut.result()
-                room = max(0, MAX_HOSTNAMES - len(names))
-                new_names = [n for n in found_names if n not in names]
-                if len(new_names) > room:
-                    accepted = set(names) | set(sorted(new_names)[:room])
-                    found_names = [n for n in found_names if n in accepted]
-                    if "truncated" not in status:
-                        status += f" (truncated to {MAX_HOSTNAMES} total names)"
+                src, found_names, found_ips, status = fut.result()
                 names.update(found_names)
-                for ip in found_ips:
-                    source_ips.setdefault(ip, set()).add(src)
-                if extra_ep:
-                    js_endpoints.extend(extra_ep)
                 for n in found_names:
                     name_sources.setdefault(n, set()).add(src)
+                for ip in found_ips:
+                    source_ips.setdefault(ip, set()).add(src)
                 source_status[src] = {"status": status, "names": str(len(found_names)), "ips": str(len(found_ips))}
         prog.remove_task(t)
 
-    provider_names = set(names)
-    wordlist_names: Set[str] = set()
-    wildcard_ips: Set[str] = set()
     if args.resolve_subdomains:
-        words = list(DEFAULT_WORDLIST)
+        words = DEFAULT_WORDLIST
         if args.wordlist:
-            wordlist_path = Path(args.wordlist)
-            if not wordlist_path.is_file():
-                raise RuntimeError(f"Wordlist file not found: {args.wordlist}")
-            words = [l.strip() for l in wordlist_path.read_text(
-                encoding="utf-8", errors="ignore").splitlines() if l.strip()]
-            if not words:
-                raise RuntimeError(f"Wordlist file is empty: {args.wordlist}")
-        if len(words) > MAX_WORDLIST_ENTRIES:
-            warn(f"Wordlist truncated to {MAX_WORDLIST_ENTRIES} entries "
-                 f"(was {len(words)}).")
-            words = words[:MAX_WORDLIST_ENTRIES]
-        for w in words:
-            label = strip_wildcard(str(w).strip().lower())
-            if _LABEL_RE.fullmatch(label):
-                wordlist_names.add(f"{label}.{target}")
-        wildcard_ips = detect_wildcard(target)
-        if wildcard_ips:
-            warn("Wildcard DNS detected - wordlist names answering only "
-                 "with wildcard IPs will be filtered out.")
-        names.update(wordlist_names)
+            words = [l.strip() for l in Path(args.wordlist).read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()]
+        for w in words[:1500]:
+            w = strip_wildcard(w)
+            if re.fullmatch(r"[a-z0-9_-]{1,63}", w):
+                names.add(f"{w}.{target}")
+        if has_wildcard(target):
+            warn("Wildcard DNS detected — bruteforce results may be noisy.")
 
     scoped_names = sorted(n for n in names if is_subdomain_of(n, target))
-    if len(scoped_names) > MAX_HOSTNAMES:
-        warn(f"Hostname list truncated to {MAX_HOSTNAMES} "
-             f"(was {len(scoped_names)}).")
-        scoped_names = sorted(set(scoped_names[:MAX_HOSTNAMES]) | {target})
     info(f"Resolved names to check: {len(scoped_names)}")
 
     dns_records = resolve_bulk(scoped_names, workers=args.workers)
-    if wildcard_ips:
-        dns_records, filtered = filter_wildcard_records(
-            dns_records, wildcard_ips, protected_names=provider_names)
-        if filtered:
-            info(f"Filtered {len(filtered)} wildcard DNS false positive(s).")
-            scoped_names = [n for n in scoped_names if n not in set(filtered)]
     for ip in target_ips:
         source_ips.setdefault(ip, set()).add("target_dns")
     for r in dns_records:
@@ -2035,13 +1521,6 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             source_ips[r["ip"]].add(s)
 
     all_ips = set(source_ips.keys()) | set(target_ips)
-    if len(all_ips) > MAX_CANDIDATE_IPS:
-        warn(f"Candidate IP list truncated to {MAX_CANDIDATE_IPS} "
-             f"(was {len(all_ips)}).")
-        keep = set(target_ips) | set(sorted(all_ips - set(target_ips))
-                                     [:max(0, MAX_CANDIDATE_IPS - len(target_ips))])
-        all_ips = keep
-        source_ips = {ip: srcs for ip, srcs in source_ips.items() if ip in keep}
     info(f"Enriching {len(all_ips)} candidate IPs...")
 
     def enrich_one(ip: str) -> Dict[str, Any]:
@@ -2050,11 +1529,8 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         if args.asn:
             asn = asn_lookup(ip)
         asn_cdn = fingerprint_asn_cdn(asn) if asn != "skipped" else ""
-        # BUG FIX: Treat all major CDN ASNs as CDN, not just Cloudflare
-        cdn_asns = ("AWS / CloudFront", "Akamai", "Fastly", "Imperva",
-                    "Microsoft / Azure", "Google Cloud", "Cloudflare")
-        is_cdn = cf_range or any(c in asn_cdn for c in cdn_asns)
-        cdn_name = "Cloudflare" if cf_range else asn_cdn
+        is_cdn = cf_range or ("Cloudflare" in asn_cdn)
+        cdn_name = "Cloudflare" if (cf_range or "Cloudflare" in asn_cdn) else asn_cdn
         if ip in target_ips and cdn_detected:
             is_cdn = True
             cdn_name = cdn_type or cdn_name or "CDN"
@@ -2071,36 +1547,29 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             "score": 0.0,
             "sources": sorted(source_ips.get(ip, set())),
             "dns_hosts": sorted({r["host"] for r in dns_records if r["ip"] == ip}),
-            "shodan_ports": [p for p in (shodan_info.get("ports") or [])
-                             if isinstance(p, int)] if isinstance(shodan_info, dict) else [],
-            "shodan_hostnames": _as_str_list(
-                shodan_info.get("hostnames") if isinstance(shodan_info, dict) else []),
+            "shodan_ports": shodan_info.get("ports", []),
+            "shodan_hostnames": shodan_info.get("hostnames", []),
         }
 
     with cf.ThreadPoolExecutor(max_workers=8) as ex:
         candidates = list(ex.map(enrich_one, sorted(all_ips)))
 
     baseline_der: Optional[bytes] = None
-    if active and target_ips:
+    if args.active and target_ips:
         baseline_der = _get_cert_der(target_ips[0], target, 443)
 
     potential_origins: List[Dict[str, Any]] = []
     verified_origins: List[Dict[str, Any]] = []
-    neighbor_results: List[Dict[str, Any]] = []
 
-    if active:
+    if args.active:
         non_cdn = [c for c in candidates if not c["is_cdn"]]
-        info(f"Active verification on {len(non_cdn)} non-CDN IPs (profile={args.profile})...")
+        info(f"Active verification (Unwaf + SNI + Subdomain Host) on {len(non_cdn)} non-CDN IPs...")
 
         def _verify(c: Dict[str, Any]):
             v = active_verify_ip(c["ip"], target, baseline_html, baseline_headers,
-                                 baseline_der, favicon, args.ports, c.get("dns_hosts"),
-                                 profile, set(target_ips), cdn_detected)
+                                 baseline_der, favicon, check_ports=args.ports,
+                                 subdomain_hosts=c.get("dns_hosts"))
             c.update(v)
-            # BUG FIX: Sync is_cdn if active verification detected CDN headers
-            if v.get("cdn_edge"):
-                c["is_cdn"] = True
-                c["is_cf"] = "cloudflare" in (v.get("cdn_name") or "").lower()
             return c
 
         with cf.ThreadPoolExecutor(max_workers=6) as ex:
@@ -2120,27 +1589,10 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                 success(f"🔥 CONFIRMED ORIGIN: {c['ip']} (Score: {c['score']}%, Host: {c.get('matched_host') or target})")
             elif cls == "POTENTIAL_ORIGIN":
                 potential_origins.append(c)
-
-        if getattr(args, "scan_neighbors", False) and _TOR_MODE:
-            _tor_block("Neighbour scan (--scan-neighbors)")
-        if getattr(args, "scan_neighbors", False) and not _TOR_MODE:
-            confirmed_ips = [c["ip"] for c in verified_origins + potential_origins if not c.get("is_cdn")]
-            if confirmed_ips:
-                neighbor_results = scan_neighbors(
-                    target, sorted(set(confirmed_ips)), profile,
-                    baseline_html, baseline_headers, baseline_der, favicon,
-                    set(target_ips), cdn_detected, workers=args.workers
-                )
-                neighbor_results = [n for n in (normalize_candidate(x)
-                                                for x in neighbor_results) if n]
-                for n in neighbor_results:
-                    if all(x.get("ip") != n["ip"] for x in candidates):
-                        candidates.append(n)
-                    if n.get("classification") == "CONFIRMED_ORIGIN" and all(
-                            x.get("ip") != n["ip"] for x in verified_origins):
-                        verified_origins.append(n)
-                    if all(x.get("ip") != n["ip"] for x in potential_origins):
-                        potential_origins.append(n)
+            elif c["ip"] in target_ips and not cdn_detected and not c["is_cdn"]:
+                c["classification"] = "DIRECT_TARGET_ORIGIN"
+                c["score"] = 100.0
+                potential_origins.append(c)
     else:
         for c in candidates:
             if not c["is_cdn"]:
@@ -2161,7 +1613,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
     if new_alerts:
         warn(f"NEW non-CDN candidate/origin IPs since last scan: {', '.join(new_alerts)}")
 
-    return normalize_report(ScanReport(
+    return ScanReport(
         target=target,
         generated_at=dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
         target_ips=target_ips,
@@ -2169,173 +1621,16 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         cdn_type=cdn_type or ("Direct / Origin Server" if not cdn_detected else ""),
         waf_notes=server_note,
         favicon=favicon,
-        js_endpoints=sorted(set(js_endpoints))[:50],
-        neighbor_ips=neighbor_results,
         source_status=source_status,
         resolved_subdomains=dns_records,
         candidates=candidates,
         potential_origins=potential_origins,
         verified_origins=verified_origins,
         new_origins_alert=new_alerts,
-    ))
-
-
-def _as_float(value: Any, default: float = 0.0) -> float:
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return default
-    if math.isnan(num) or math.isinf(num):
-        return default
-    return num
-
-
-def _as_str_list(value: Any, limit: int = 200) -> List[str]:
-    if isinstance(value, (str, bytes)) or value is None:
-        return [str(value)] if isinstance(value, str) and value else []
-    try:
-        items = list(value)
-    except TypeError:
-        return []
-    return [str(x) for x in items if x is not None][:limit]
-
-
-def _valid_ip(value: str) -> bool:
-    try:
-        ipaddress.ip_address(value)
-        return True
-    except (ValueError, TypeError):
-        return False
-
-
-def normalize_candidate(raw: Any) -> Optional[Dict[str, Any]]:
-    """Coerce a candidate/neighbour dict to the shape renderers expect.
-
-    Returns None for entries without a valid IP. Every other field gets
-    a safe type/default, so text/json/html/csv/sarif/md/pdf/nuclei
-    rendering cannot crash on unexpected shapes.
-    """
-    if not isinstance(raw, dict):
-        return None
-    ip = str(raw.get("ip", "")).strip()
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
-        return None
-    score = max(0.0, min(100.0, _as_float(raw.get("score"))))
-    ports: List[int] = []
-    for p in _as_str_list(raw.get("open_ports"), limit=64):
-        try:
-            port = int(float(p))
-        except ValueError:
-            continue
-        if 1 <= port <= 65535:
-            ports.append(port)
-    matched = str(raw.get("matched_host") or "")
-    if matched and not _valid_hostname(matched):
-        matched = ""
-    shodan_ports: List[int] = []
-    for p in _as_str_list(raw.get("shodan_ports"), limit=64):
-        val = _as_float(p, -1)
-        if 1 <= val <= 65535:
-            shodan_ports.append(int(val))
-    return {
-        "ip": ip,
-        "version": addr.version,
-        "asn": str(raw.get("asn") or "UNKNOWN"),
-        "is_cf": bool(raw.get("is_cf")),
-        "is_cdn": bool(raw.get("is_cdn")),
-        "cdn_name": str(raw.get("cdn_name") or ""),
-        "score": score,
-        "classification": str(raw.get("classification") or ""),
-        "html_sim": _as_float(raw.get("html_sim")),
-        "ssl_sim": _as_float(raw.get("ssl_sim")),
-        "header_sim": _as_float(raw.get("header_sim")),
-        "favicon_match": bool(raw.get("favicon_match")),
-        "sources": _as_str_list(raw.get("sources")),
-        "dns_hosts": [h for h in _as_str_list(raw.get("dns_hosts"))
-                      if _valid_hostname(h)],
-        "curl_cmd": str(raw.get("curl_cmd") or ""),
-        "matched_host": matched,
-        "reachable": bool(raw.get("reachable")),
-        "cdn_edge": bool(raw.get("cdn_edge")),
-        "open_ports": ports,
-        "shodan_ports": shodan_ports,
-        "shodan_hostnames": _as_str_list(raw.get("shodan_hostnames")),
-    }
-
-
-def _normalize_candidates(raw: Any) -> List[Dict[str, Any]]:
-    if isinstance(raw, (str, bytes, dict)) or raw is None:
-        raw = [raw] if isinstance(raw, dict) else []
-    out = []
-    for item in list(raw)[:MAX_CANDIDATE_IPS]:
-        cand = normalize_candidate(item)
-        if cand:
-            out.append(cand)
-    return out
-
-
-def normalize_report(r: ScanReport) -> ScanReport:
-    """Coerce every ScanReport field to a renderer-safe shape, in place."""
-    r.target = str(getattr(r, "target", "") or "")
-    r.generated_at = str(getattr(r, "generated_at", "") or "")
-    raw_target_ips = _as_str_list(getattr(r, "target_ips", []))
-    r.target_ips = clean_ips(raw_target_ips, limit=MAX_CANDIDATE_IPS) or \
-        [ip for ip in raw_target_ips if _valid_ip(ip)]
-    r.behind_cdn = bool(getattr(r, "behind_cdn", False))
-    r.cdn_type = str(getattr(r, "cdn_type", "") or "")
-    r.waf_notes = str(getattr(r, "waf_notes", "") or "")
-    fav = getattr(r, "favicon", None)
-    r.favicon = {str(k): str(v) for k, v in fav.items()} if isinstance(fav, dict) else {}
-    r.js_endpoints = _as_str_list(getattr(r, "js_endpoints", []), limit=50)
-    r.neighbor_ips = _normalize_candidates(getattr(r, "neighbor_ips", []))
-    status = getattr(r, "source_status", None)
-    clean_status: Dict[str, Dict[str, str]] = {}
-    if isinstance(status, dict):
-        for k, v in status.items():
-            if isinstance(v, dict):
-                clean_status[str(k)] = {
-                    "status": str(v.get("status", "")),
-                    "names": str(v.get("names", "0")),
-                    "ips": str(v.get("ips", "0")),
-                }
-            else:
-                clean_status[str(k)] = {"status": str(v), "names": "0", "ips": "0"}
-    r.source_status = clean_status
-    rows = getattr(r, "resolved_subdomains", None)
-    clean_rows: List[Dict[str, str]] = []
-    if isinstance(rows, (list, tuple)):
-        for row in rows[:MAX_HOSTNAMES]:
-            if isinstance(row, dict) and _valid_hostname(str(row.get("host", ""))) \
-                    and _valid_ip(str(row.get("ip", ""))):
-                clean_rows.append({"host": str(row["host"]), "ip": str(row["ip"]),
-                                   "type": str(row.get("type", ""))})
-    r.resolved_subdomains = clean_rows
-    r.candidates = _normalize_candidates(getattr(r, "candidates", []))
-    r.potential_origins = _normalize_candidates(getattr(r, "potential_origins", []))
-    r.verified_origins = _normalize_candidates(getattr(r, "verified_origins", []))
-    r.new_origins_alert = [ip for ip in _as_str_list(
-        getattr(r, "new_origins_alert", [])) if _valid_ip(ip)]
-    return r
-
-
-class _NullProgress:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def add_task(self, *a, **kw):
-        return 0
-
-    def remove_task(self, *a, **kw):
-        pass
+    )
 
 
 def report_to_dict(r: ScanReport) -> Dict[str, Any]:
-    r = normalize_report(r)
     return {
         "tool": "FlareTracer",
         "version": VERSION,
@@ -2346,8 +1641,6 @@ def report_to_dict(r: ScanReport) -> Dict[str, Any]:
         "cdn_type": r.cdn_type,
         "waf_notes": r.waf_notes,
         "favicon": r.favicon,
-        "js_endpoints": r.js_endpoints,
-        "neighbor_ips": r.neighbor_ips,
         "source_status": r.source_status,
         "resolved_subdomains": r.resolved_subdomains,
         "candidates": r.candidates,
@@ -2358,7 +1651,6 @@ def report_to_dict(r: ScanReport) -> Dict[str, Any]:
 
 
 def render_html(reports: List[ScanReport]) -> str:
-    reports = [normalize_report(r) for r in reports]
     esc = html.escape
     sections = []
     for r in reports:
@@ -2372,9 +1664,9 @@ def render_html(reports: List[ScanReport]) -> str:
                 else '<span class="blue">' + esc(cls) + '</span>'
             )
             origin_rows += f"""<tr>
-                <td class="ip">{esc(str(c.get('ip', '')))}</td>
-                <td>{esc(str(c.get('version', '')))}</td>
-                <td>{esc(str(c.get('asn', '')))}</td>
+                <td class="ip">{esc(c['ip'])}</td>
+                <td>{esc(str(c['version']))}</td>
+                <td>{esc(str(c['asn']))}</td>
                 <td>{esc(str(c.get('cdn_name') or ('Cloudflare' if c.get('is_cf') else 'Direct')))}</td>
                 <td>{esc(str(c.get('score', 0.0)))}%</td>
                 <td>{esc(str(c.get('html_sim', '')))}%</td>
@@ -2385,23 +1677,22 @@ def render_html(reports: List[ScanReport]) -> str:
         if not origin_rows:
             origin_rows = '<tr><td colspan="9">No potential origins found.</td></tr>'
         sub_rows = ""
-        cdn_by_ip = {c["ip"]: c.get("is_cdn", False) for c in r.candidates}
+        cdn_by_ip = {c["ip"]: c["is_cdn"] for c in r.candidates}
         cdn_name_by_ip = {c["ip"]: (c.get("cdn_name") or "CDN") for c in r.candidates}
         for row in r.resolved_subdomains:
             in_cdn = cdn_by_ip.get(row["ip"], False)
             tag = f'<span class="red">{esc(cdn_name_by_ip.get(row["ip"], "CDN"))}</span>' if in_cdn else '<span class="green">ORIGIN?</span>'
             sub_rows += f"""<tr>
-                <td class="ip">{esc(str(row.get('host', '')))}</td>
-                <td>{esc(str(row.get('ip', '')))}</td>
-                <td>{esc(str(row.get('type', '')))}</td>
+                <td class="ip">{esc(row['host'])}</td>
+                <td>{esc(row['ip'])}</td>
+                <td>{esc(row['type'])}</td>
                 <td>{tag}</td>
             </tr>"""
         src_rows = "".join(
-            f"<tr><td>{esc(k)}</td><td>{esc(str(v.get('status', '')))}</td><td>{esc(str(v.get('names', '0')))}</td><td>{esc(str(v.get('ips', '0')))}</td></tr>"
+            f"<tr><td>{esc(k)}</td><td>{esc(v['status'])}</td><td>{esc(v['names'])}</td><td>{esc(v['ips'])}</td></tr>"
             for k, v in sorted(r.source_status.items())
         )
         fav_str = ", ".join(f"{k}={v}" for k, v in r.favicon.items()) if r.favicon else "N/A"
-        ep_str = ", ".join(r.js_endpoints[:20]) if r.js_endpoints else "None"
         header_note = r.cdn_type
         if r.waf_notes and r.waf_notes != r.cdn_type:
             header_note = f"{r.cdn_type} | {r.waf_notes}"
@@ -2411,7 +1702,6 @@ def render_html(reports: List[ScanReport]) -> str:
             <div class="title">[+] Target: {esc(r.target)}</div>
             <div class="info">Generated: {esc(r.generated_at)} | CDN/WAF: {esc(header_note or 'None')} | Target IPs: {esc(', '.join(r.target_ips))}</div>
             <div class="info">Favicon Hashes: {esc(fav_str)}</div>
-            <div class="info">JS Endpoints: {esc(ep_str)}</div>
             <div class="title">[+] Potential / Verified Origin Servers</div>
             <table>
                 <tr><th>IP</th><th>Ver</th><th>ASN</th><th>CDN/WAF</th><th>Score</th><th>HTML</th><th>SSL</th><th>Status</th><th>Verify Command</th></tr>
@@ -2447,7 +1737,6 @@ code{{color:#e6edf3;background:#21262d;padding:2px 4px;border-radius:3px}}
 
 
 def render_sarif(reports: List[ScanReport]) -> str:
-    reports = [normalize_report(r) for r in reports]
     results = []
     for r in reports:
         for c in r.potential_origins:
@@ -2456,8 +1745,8 @@ def render_sarif(reports: List[ScanReport]) -> str:
                 "ruleId": "FLARETRACER_ORIGIN_EXPOSURE",
                 "level": level,
                 "message": {
-                    "text": f"Potential origin/candidate IP {c.get('ip', '')} for {r.target} "
-                            f"(classification={c.get('classification')}, score={c.get('score')}%, ASN={c.get('asn', '')})"
+                    "text": f"Potential origin/candidate IP {c['ip']} for {r.target} "
+                            f"(classification={c.get('classification')}, score={c.get('score')}%, ASN={c['asn']})"
                 },
                 "locations": [{
                     "physicalLocation": {
@@ -2465,57 +1754,20 @@ def render_sarif(reports: List[ScanReport]) -> str:
                         "region": {"startLine": 1}
                     }
                 }],
-                "properties": {"ip": c.get("ip", ""), "asn": c.get("asn", ""), "sources": c.get("sources", [])}
+                "properties": {"ip": c["ip"], "asn": c["asn"], "sources": c["sources"]}
             })
     return json.dumps({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
             "tool": {"driver": {"name": "FlareTracer", "version": VERSION,
-                                "informationUri": "https://github.com/huzaifa818/FlareTracer"}},
+                                "informationUri": GITHUB_URL}},
             "results": results
         }]
     }, indent=2)
 
 
-def render_nuclei(reports: List[ScanReport]) -> str:
-    reports = [normalize_report(r) for r in reports]
-    # BUG FIX: Correct YAML indentation for Nuclei raw requests
-    lines: List[str] = ["id: flaretracer-origin-exposure",
-                        "info:",
-                        "  name: FlareTracer Origin Exposure",
-                        "  author: huzaifa818",
-                        "  severity: info",
-                        "  description: Potential Cloudflare origin IP exposure discovered by FlareTracer",
-                        "  tags: cloudflare,origin,recon",
-                        "",
-                        "http:"]
-    for r in reports:
-        for c in sorted(r.potential_origins, key=lambda x: x.get("score", 0), reverse=True):
-            ip = c.get("ip", "")
-            host_header = c.get("matched_host") or r.target
-            lines.extend([
-                "  - raw:",
-                "      - |",
-                f"        GET / HTTP/1.1",
-                f"        Host: {host_header}",
-                f"        User-Agent: Mozilla/5.0",
-                f"    host: {ip}",
-                f"    port: 80",
-                f"    matchers:",
-                f"      - type: status",
-                f"        status:",
-                f"          - 200",
-                f"          - 301",
-                f"          - 302",
-                f"          - 401",
-                f"          - 403",
-            ])
-    return "\n".join(lines) + "\n"
-
-
 def render_markdown(reports: List[ScanReport]) -> str:
-    reports = [normalize_report(r) for r in reports]
     lines = [f"# FlareTracer v{VERSION} Report\n"]
     for r in reports:
         lines.append(f"## Target: `{r.target}`\n")
@@ -2524,22 +1776,26 @@ def render_markdown(reports: List[ScanReport]) -> str:
         lines.append(f"- **Target IPs:** {', '.join(r.target_ips)}")
         if r.favicon:
             lines.append(f"- **Favicon MMH3:** `{r.favicon.get('mmh3')}` | MD5: `{r.favicon.get('md5')}`")
-        if r.js_endpoints:
-            lines.append(f"- **JS Endpoints:** {', '.join(r.js_endpoints[:20])}")
         lines.append("\n### Potential / Verified Origin IPs\n")
         lines.append("| IP | ASN | Score | Class | Sources | Curl Command |")
         lines.append("|---|---|---|---|---|---|")
         for c in sorted(r.potential_origins, key=lambda x: x.get("score", 0), reverse=True):
-            lines.append(f"| `{c.get('ip', '')}` | {c.get('asn', '')} | {c.get('score', '')}% | {c.get('classification', '')} "
-                         f"| {', '.join(c.get('sources', []))} | `{c.get('curl_cmd', '')}` |")
+            lines.append(f"| `{c['ip']}` | {c['asn']} | {c.get('score', '')}% | {c.get('classification', '')} "
+                         f"| {', '.join(c['sources'])} | `{c.get('curl_cmd', '')}` |")
         lines.append(f"\n### Resolved Subdomains ({len(r.resolved_subdomains)})\n")
         for s in r.resolved_subdomains[:200]:
-            lines.append(f"- `{s.get('host', '')}` → `{s.get('ip', '')}` ({s.get('type', '')})")
+            lines.append(f"- `{s['host']}` → `{s['ip']}` ({s['type']})")
     return "\n".join(lines) + "\n"
 
 
+def _csv_safe(value: Any) -> Any:
+    """Neutralise spreadsheet formula injection in exported cells."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 def render_csv(reports: List[ScanReport]) -> str:
-    reports = [normalize_report(r) for r in reports]
     buf = io.StringIO()
     fields = ["target", "ip", "version", "asn", "is_cf", "is_cdn", "cdn_name", "classification", "score",
               "html_sim", "ssl_sim", "header_sim", "favicon_match", "sources", "dns_hosts", "curl_cmd"]
@@ -2547,80 +1803,50 @@ def render_csv(reports: List[ScanReport]) -> str:
     w.writeheader()
     for r in reports:
         for c in r.candidates:
-            w.writerow({
-                "target": r.target, "ip": c.get("ip", ""), "version": c.get("version", ""), "asn": c.get("asn", ""),
+            w.writerow({k: _csv_safe(v) for k, v in {
+                "target": r.target, "ip": c["ip"], "version": c["version"], "asn": c["asn"],
                 "is_cf": c.get("is_cf"), "is_cdn": c.get("is_cdn"), "cdn_name": c.get("cdn_name", ""),
                 "classification": c.get("classification", ""), "score": c.get("score", 0.0),
                 "html_sim": c.get("html_sim", ""), "ssl_sim": c.get("ssl_sim", ""),
                 "header_sim": c.get("header_sim", ""), "favicon_match": c.get("favicon_match", ""),
                 "sources": ",".join(c.get("sources", [])), "dns_hosts": ",".join(c.get("dns_hosts", [])),
                 "curl_cmd": c.get("curl_cmd", ""),
-            })
+            }.items()})
     return buf.getvalue()
-
-
-def render_pdf(reports: List[ScanReport]) -> bytes:
-    reports = [normalize_report(r) for r in reports]
-    try:
-        from reportlab.lib import colors
-        from reportlab.lib.pagesizes import A4, landscape
-        from reportlab.lib.styles import getSampleStyleSheet
-        from reportlab.lib.units import mm
-        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-    except ImportError as exc:
-        raise RuntimeError("PDF requires ReportLab: pip install reportlab") from exc
-    esc = html.escape
-    buf = io.BytesIO()
-    styles = getSampleStyleSheet()
-    story = [Paragraph(f"FlareTracer v{VERSION} Report", styles["Title"]), Spacer(1, 4 * mm)]
-    for r in reports:
-        story.append(Paragraph(f"Target: {esc(r.target)}", styles["Heading2"]))
-        story.append(Paragraph(
-            f"Generated: {esc(r.generated_at)} | Behind CDN: {r.behind_cdn} | "
-            f"CDN: {esc(r.cdn_type or r.waf_notes)}", styles["BodyText"]))
-        rows = [["IP", "ASN", "Score", "Class", "Sources"]]
-        for c in sorted(r.potential_origins, key=lambda x: x.get("score", 0), reverse=True):
-            rows.append([esc(str(c.get("ip", ""))), esc(str(c.get("asn", ""))),
-                         f"{c.get('score', 0)}%", esc(str(c.get("classification", ""))),
-                         esc(", ".join(c.get("sources", [])))])
-        tbl = Table(rows, repeatRows=1)
-        tbl.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#203a5b")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
-            ("FONTSIZE", (0, 0), (-1, -1), 8),
-        ]))
-        story.append(tbl)
-        story.append(Spacer(1, 4 * mm))
-    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), rightMargin=15 * mm,
-                            leftMargin=15 * mm, topMargin=15 * mm, bottomMargin=15 * mm)
-    doc.build(story)
-    return buf.getvalue()
-
-
-def render_text(reports: List[ScanReport]) -> str:
-    """Plain text report for --output-file in text mode."""
-    reports = [normalize_report(r) for r in reports]
-    lines = [f"FlareTracer v{VERSION} | Authorized Assessment Report"]
-    for r in reports:
-        lines.append("=" * 60)
-        lines.append(f"Target: {r.target}")
-        lines.append(f"Target IPs: {', '.join(r.target_ips)}")
-        lines.append(f"Behind CDN/WAF: {r.behind_cdn} ({r.cdn_type or r.waf_notes or 'None'})")
-        lines.append(f"Favicon MMH3: {r.favicon.get('mmh3', 'N/A')}")
-        if r.js_endpoints:
-            lines.append(f"JS Endpoints: {', '.join(r.js_endpoints[:20])}")
-        lines.append("Potential Origins:")
-        for c in sorted(r.potential_origins, key=lambda x: x.get("score", 0), reverse=True):
-            lines.append(f"  - {c.get('ip', '')} | ASN: {c.get('asn', '')} | Score: {c.get('score', 0)}% | "
-                         f"Class: {c.get('classification')} | Curl: {c.get('curl_cmd', '')}")
-    return "\n".join(lines) + "\n"
 
 
 def render_cli(reports: List[ScanReport]) -> None:
-    reports = [normalize_report(r) for r in reports]
-    if Panel is None or Table is None:
-        sys.stdout.write(render_text(reports))
+    if _PLAIN or Panel is None or Table is None:
+        # Plain fallback (--no-color / NO_COLOR / rich missing): same
+        # information, no colours, panels or table drawing.
+        for r in reports:
+            cdn_label = r.cdn_type or ""
+            if r.waf_notes and r.waf_notes != cdn_label:
+                cdn_label = f"{cdn_label} | {r.waf_notes}" if cdn_label else r.waf_notes
+            print()
+            print("Scan Summary")
+            print(f"Target:              {r.target}")
+            print(f"Target IPs:          {', '.join(r.target_ips)}")
+            print(f"CDN / WAF / Server:  {cdn_label or 'None detected'}")
+            print(f"Subdomains Resolved: {len(r.resolved_subdomains)}")
+            print(f"Candidate IPs:       {len(r.candidates)}")
+            print(f"Potential Origins:   {len(r.potential_origins)}")
+            print(f"Confirmed Origins:   {len(r.verified_origins)}")
+            if r.candidates:
+                print("\nAll Candidate IPs & CDN/WAF Classification")
+                for c in sorted(r.candidates, key=lambda x: (not x.get("is_cdn", False), -(x.get("score", 0) or 0))):
+                    cdn_lbl = c.get("cdn_name") or ("Cloudflare" if c.get("is_cf") else "Origin/Direct")
+                    print(f"  {c['ip']}  {c['asn']}  {cdn_lbl}  {c.get('score', 0.0)}%  {c.get('classification', '')}")
+            if r.potential_origins:
+                print("\nPotential / Verified Origin IPs")
+                for c in sorted(r.potential_origins, key=lambda x: x.get("score", 0), reverse=True):
+                    hosts = ", ".join(c.get("dns_hosts", [])[:2]) or "-"
+                    print(f"  {c['ip']}  {c['asn']}  {c.get('score', 0.0)}%  {c.get('classification', '')}  {hosts}")
+                cmds = [c["curl_cmd"] for c in r.potential_origins[:5] if c.get("curl_cmd")]
+                if cmds:
+                    print("\nVerify commands (run manually if authorized):")
+                    for cmd in cmds:
+                        print(f"  {cmd}")
         return
     for r in reports:
         console.print()
@@ -2641,8 +1867,6 @@ def render_cli(reports: List[ScanReport]) -> None:
 
         if r.favicon:
             info(f"Favicon: MMH3={r.favicon.get('mmh3')} | MD5={r.favicon.get('md5')} | SHA256={r.favicon.get('sha256', '')[:16]}...")
-        if r.js_endpoints:
-            info(f"JS Endpoints ({len(r.js_endpoints)}): {', '.join(r.js_endpoints[:10])}")
 
         if r.candidates:
             t_all = Table(title="[bold cyan]All Candidate IPs & CDN/WAF Classification[/bold cyan]", header_style="bold blue")
@@ -2653,7 +1877,7 @@ def render_cli(reports: List[ScanReport]) -> None:
             t_all.add_column("Status")
             for c in sorted(r.candidates, key=lambda x: (not x.get("is_cdn", False), -(x.get("score", 0) or 0))):
                 cdn_lbl = c.get("cdn_name") or ("Cloudflare" if c.get("is_cf") else "Origin/Direct")
-                t_all.add_row(str(c.get("ip", "")), str(c.get("asn", "")), escape(str(cdn_lbl)),
+                t_all.add_row(c["ip"], str(c["asn"]), escape(str(cdn_lbl)),
                               f"{c.get('score', 0.0)}%", escape(str(c.get("classification", ""))))
             console.print(t_all)
 
@@ -2673,7 +1897,7 @@ def render_cli(reports: List[ScanReport]) -> None:
                     else "[cyan]CANDIDATE[/cyan]"
                 )
                 hosts = ", ".join(c.get("dns_hosts", [])[:2])
-                t.add_row(str(c.get("ip", "")), str(c.get("asn", "")), f"{c.get('score', 0.0)}%", status_txt, hosts or "-")
+                t.add_row(c["ip"], str(c["asn"]), f"{c.get('score', 0.0)}%", status_txt, hosts or "-")
             console.print(t)
 
             if any("curl_cmd" in c for c in r.potential_origins):
@@ -2682,122 +1906,47 @@ def render_cli(reports: List[ScanReport]) -> None:
                     console.print(f"  [cyan]{escape(c.get('curl_cmd', ''))}[/cyan]")
 
 
-def sign_data(data: bytes, key_hex: Optional[str] = None) -> str:
-    """Ed25519-sign data. Key comes from FLARETRACER_SIGN_KEY (env only).
-
-    A generated private key is NEVER printed or logged. Without an env
-    key the signature is one-off; set FLARETRACER_SIGN_KEY to reuse a key.
-    """
-    try:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    except ImportError as exc:
-        raise RuntimeError("Signing requires cryptography: pip install cryptography") from exc
-    key_hex = key_hex or os.environ.get("FLARETRACER_SIGN_KEY")
-    if key_hex:
-        _register_secret(key_hex)
-        try:
-            raw = bytes.fromhex(key_hex.strip())
-        except ValueError as exc:
-            raise RuntimeError("FLARETRACER_SIGN_KEY is not valid hex "
-                               "(expected a 32-byte ed25519 private key).") from exc
-        if len(raw) != 32:
-            raise RuntimeError("FLARETRACER_SIGN_KEY must be a 32-byte "
-                               "ed25519 private key (64 hex characters).")
-        priv = Ed25519PrivateKey.from_private_bytes(raw)
-    else:
-        priv = Ed25519PrivateKey.generate()
-        warn("No FLARETRACER_SIGN_KEY set: using a one-off signing key. "
-             "The private key is not printed; set the env var to sign "
-             "with a reusable key.")
-    sig = priv.sign(data)
-    return base64.b64encode(sig).decode("ascii")
-
-
-def send_webhook(url: Optional[str], reports: List[ScanReport]) -> None:
-    """Send summary to the webhook in FLARETRACER_WEBHOOK_URL (env only).
-
-    The URL itself is a secret and is never printed or logged.
-    """
-    url = url or os.environ.get("FLARETRACER_WEBHOOK_URL")
-    if not url:
-        warn("Webhook requested but FLARETRACER_WEBHOOK_URL is not set.")
-        return
-    _register_secret(url)
-    reports = [normalize_report(r) for r in reports]
-    payload = {
-        "tool": "FlareTracer",
-        "version": VERSION,
-        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "reports": [
-            {"target": r.target, "origins": [c["ip"] for c in r.potential_origins],
-             "confirmed": [c["ip"] for c in r.verified_origins]}
-            for r in reports
-        ],
-    }
-    text = "FlareTracer scan complete: " + ", ".join(
-        f"{r.target} ({len(r.potential_origins)} origins)" for r in reports
-    )
-    if "slack.com" in url:
-        body = {"text": text}
-    elif "discord.com" in url or "discordapp.com" in url:
-        body = {"content": text}
-    else:
-        body = payload
-    try:
-        r = http_post(url, json_body=body, timeout=10)
-        if r.status_code < 300:
-            success("Webhook sent.")
-        else:
-            warn(f"Webhook failed: HTTP {r.status_code}")
-    except Exception as exc:
-        warn(f"Webhook error: {type(exc).__name__}")
-        debug_exc(exc, "webhook")
-
-
-def write_output(path: str, content: Any) -> None:
+def write_output(path: str, content: str) -> None:
     p = Path(path)
-    if p.is_dir():
-        raise RuntimeError(f"Output path is a directory: {path}")
     p.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(content, bytes):
-        with tempfile.NamedTemporaryFile("wb", dir=str(p.parent), delete=False) as f:
-            tmp = Path(f.name)
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-    else:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(p.parent), delete=False) as f:
-            tmp = Path(f.name)
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(p.parent), delete=False) as f:
+        tmp = Path(f.name)
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
     tmp.replace(p.resolve())
 
 
 
-def _parse_version(value: Any) -> Tuple[int, ...]:
-    parts = re.findall(r"\d+", str(value or ""))
-    return tuple(int(p) for p in parts[:3]) or (0,)
+# ---------------------------------------------------------------------------
+# Self-update (--update). Standard library only, so it works before any
+# third-party dependencies are installed.
+#
+# * Git clone of the official repository with no tracked local changes:
+#   fast-forward-only pull (``git pull --ff-only``). Local changes are
+#   never overwritten; a dirty tree or a non-official remote refuses.
+# * Any other copy (ZIP download, single file): report the latest
+#   GitHub release version and its URL. Nothing is overwritten.
+# * Never downgrades: if this copy is newer than the latest release,
+#   it says so and changes nothing.
+# ---------------------------------------------------------------------------
+
+def _parse_version(tag: Any) -> Optional[Tuple[int, ...]]:
+    """Parse 'v4.3.2' / '4.3.2' into a comparable tuple, else None."""
+    text = str(tag or "").strip().lstrip("vV")
+    text = text.split("-", 1)[0].split("+", 1)[0]
+    if not text:
+        return None
+    parts = []
+    for piece in text.split("."):
+        if not piece.isdigit():
+            return None
+        parts.append(int(piece))
+    return tuple(parts) if parts else None
 
 
-def _git(repo_dir: Path, *args: str, runner=subprocess.run):
-    return runner(["git", "-C", str(repo_dir), *args],
-                  capture_output=True, text=True, timeout=120)
-
-
-def _read_local_version(repo_dir: Path) -> str:
-    try:
-        text = (repo_dir / "flaretracer.py").read_text(encoding="utf-8", errors="ignore")
-        m = re.search(r'^VERSION\s*=\s*["\']([0-9.]+)["\']', text, re.M)
-        if m:
-            return m.group(1)
-    except OSError:
-        pass
-    return VERSION
-
-
-def fetch_latest_release(fetcher=None) -> Dict[str, Any]:
-    """Latest GitHub release info for huzaifa818/FlareTracer (mockable)."""
+def fetch_latest_release(fetcher: Any = None) -> Dict[str, Any]:
+    """Return the latest GitHub release for FlareTracer (mockable)."""
     if fetcher is not None:
         return fetcher()
     request = urllib.request.Request(
@@ -2806,99 +1955,140 @@ def fetch_latest_release(fetcher=None) -> Dict[str, Any]:
                  "User-Agent": f"FlareTracer/{VERSION}"})
     with urllib.request.urlopen(request, timeout=15) as response:
         data = json.loads(response.read().decode("utf-8"))
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise ValueError("Unexpected GitHub release response.")
+    return data
 
 
-def run_update(repo_dir: Optional[Path] = None, runner=subprocess.run,
-               fetcher=None, out=print) -> int:
-    """Update FlareTracer from huzaifa818/FlareTracer releases.
+def _release_info(release: Dict[str, Any]) -> Tuple[str, str]:
+    """(version, url) from a release payload, with a trusted URL only."""
+    version = str(release.get("tag_name") or "").strip().lstrip("vV")
+    url = str(release.get("html_url") or "").strip()
+    # Only ever print URLs on the official repository, whatever the
+    # API payload contains.
+    if not url.lower().startswith(f"{GITHUB_URL.lower()}/"):
+        url = f"{RELEASES_URL}/tag/v{version}" if version else RELEASES_URL
+    return version, url
 
-    Git clone: official remote + clean tree required, fast-forward only,
-    local changes are never overwritten, never downgrades.
-    Non-git copy: reports the latest release version + URL.
-    Reports the version before and after. Stdlib only.
-    """
+
+def _git(repo_dir: Path, *args: str, runner: Any = subprocess.run) -> Any:
+    return runner(["git", "-C", str(repo_dir), *args],
+                  capture_output=True, text=True, timeout=120)
+
+
+def _version_in_file(path: Path) -> Optional[str]:
+    try:
+        match = re.search(r'^VERSION\s*=\s*["\']([^"\']+)["\']',
+                          path.read_text(encoding="utf-8", errors="ignore"),
+                          re.MULTILINE)
+    except OSError:
+        return None
+    return match.group(1) if match else None
+
+
+def run_update(repo_dir: Optional[Path] = None, runner: Any = subprocess.run,
+               fetcher: Any = None, out: Any = print) -> int:
+    """Update FlareTracer: fast-forward pull in a clean official clone,
+    otherwise report the latest release. Never overwrites local changes
+    and never downgrades."""
     repo_dir = Path(repo_dir) if repo_dir else Path(__file__).resolve().parent
-    before = _read_local_version(repo_dir)
-    out(f"FlareTracer v{before} - checking for updates...")
+    out(f"FlareTracer v{VERSION} - checking for updates...")
+    current = _parse_version(VERSION)
+
+    # Latest release first: it decides whether an update exists at all
+    # and guarantees we never move to an older version.
+    latest_version, latest_url = "", RELEASES_URL
+    release_error = False
+    try:
+        latest_version, latest_url = _release_info(fetch_latest_release(fetcher))
+    except Exception:
+        release_error = True
+    latest = _parse_version(latest_version)
+    if latest is not None and current is not None and latest < current:
+        out(f"[+] This copy (v{VERSION}) is newer than the latest release "
+            f"(v{latest_version}), so there is nothing to update.")
+        out("    FlareTracer never downgrades. Latest release: "
+            f"{latest_url}")
+        return 0
+
     if (repo_dir / ".git").exists():
         try:
             remote = _git(repo_dir, "remote", "get-url", "origin", runner=runner)
             status = _git(repo_dir, "status", "--porcelain", runner=runner)
-            head = _git(repo_dir, "rev-parse", "--short", "HEAD", runner=runner)
         except (OSError, subprocess.SubprocessError) as exc:
-            out(f"[!] Could not run git: {type(exc).__name__}")
-            out(f"    Download the latest version from {GITHUB_URL}/releases")
+            out(f"[!] Could not run git: {exc}")
+            out(f"    Download the latest version from {RELEASES_URL}")
             return 1
-        remote_url = remote.stdout.strip().lower().removesuffix("/").removesuffix(".git")
-        expected = {f"https://github.com/{GITHUB_REPO.lower()}",
-                    f"git@github.com:{GITHUB_REPO.lower()}",
-                    f"ssh://git@github.com/{GITHUB_REPO.lower()}"}
-        if remote.returncode != 0 or remote_url not in expected:
+        remote_url = (remote.stdout or "").strip().lower().rstrip("/")
+        if remote_url.endswith(".git"):
+            remote_url = remote_url[:-4]
+        expected_remotes = {
+            f"https://github.com/{GITHUB_REPO.lower()}",
+            f"git@github.com:{GITHUB_REPO.lower()}",
+            f"ssh://git@github.com/{GITHUB_REPO.lower()}",
+        }
+        if remote.returncode != 0 or remote_url not in expected_remotes:
             out("[!] This git clone does not point at the official FlareTracer")
             out(f"    repository ({GITHUB_URL}), so I will not pull into it.")
             return 1
         if status.returncode != 0:
             out("[!] This folder looks like a git clone but git status failed.")
-            out(f"    Download the latest version from {GITHUB_URL}/releases")
+            out(f"    Download the latest version from {RELEASES_URL}")
             return 1
-        if status.stdout.strip():
+        # Untracked files (for example saved reports) do not block a
+        # fast-forward pull; git itself refuses if one would be
+        # overwritten. Tracked local modifications always block it.
+        tracked_changes = [
+            line for line in (status.stdout or "").splitlines()
+            if line.strip() and not line.startswith("??")
+        ]
+        if tracked_changes:
             out("[!] You have local changes in this folder, so I will not update")
             out("    automatically - your changes will not be overwritten.")
-            out("    Commit, stash or move them first, then run --update again,")
-            out(f"    or download a fresh copy from {GITHUB_URL}/releases")
+            out("    Commit or stash them first, then run --update again,")
+            out(f"    or download a fresh copy from {RELEASES_URL}")
             return 1
-        out(f"[+] Clean git clone found (v{before}"
-            + (f", commit {head.stdout.strip()}" if head.returncode == 0 and head.stdout.strip() else "")
-            + "). Pulling the latest version (fast-forward only)...")
+        if latest is not None and current is not None and latest == current:
+            out(f"[+] Already up to date: v{VERSION} is the latest release.")
+            out(f"    {latest_url}")
+            return 0
+        before = VERSION
+        out("[+] Clean official git clone found. Pulling the latest version "
+            "(fast-forward only)...")
         try:
-            pull = _git(repo_dir, "pull", "--ff-only", "origin", "main", runner=runner)
+            pull = _git(repo_dir, "pull", "--ff-only", runner=runner)
         except (OSError, subprocess.SubprocessError) as exc:
-            out(f"[!] Update failed: {type(exc).__name__}. Your files were not changed.")
+            out(f"[!] Update failed: {exc}")
             return 1
-        if pull.stdout.strip():
+        if (pull.stdout or "").strip():
             out(pull.stdout.strip())
         if pull.returncode != 0:
-            out("[!] Update failed (fast-forward not possible). Your files were not changed.")
-            if pull.stderr.strip():
-                out("    " + _redact(pull.stderr.strip().splitlines()[-1]))
-            out(f"    You can also download manually from {GITHUB_URL}/releases")
+            out("[!] Update failed. Your files were not changed.")
+            if (pull.stderr or "").strip():
+                out("    " + pull.stderr.strip().splitlines()[-1])
+            out(f"    You can also download manually from {RELEASES_URL}")
             return 1
-        after = _read_local_version(repo_dir)
-        if _parse_version(after) < _parse_version(before):
-            out(f"[!] Refusing to downgrade: v{before} -> v{after}.")
-            return 1
-        if after == before:
-            out(f"[+] Already up to date: v{before} (no downgrade, nothing changed).")
-        else:
-            out(f"[+] Updated: v{before} -> v{after}.")
-        out("    If requirements changed, run: pip install -r requirements.txt")
+        after = _version_in_file(repo_dir / "flaretracer.py") or before
+        out(f"[+] Updated: v{before} -> v{after}")
+        out("[+] Done. If requirements changed, run: pip install -r requirements.txt")
         return 0
-    # Not a git clone (e.g. downloaded file/ZIP): report latest release.
-    try:
-        latest = fetch_latest_release(fetcher)
-        tag = str(latest.get("tag_name") or latest.get("name") or "").strip()
-        latest_version = tag.lstrip("vV")
-        url = str(latest.get("html_url") or f"{GITHUB_URL}/releases")
-        if latest_version:
-            if _parse_version(latest_version) > _parse_version(before):
-                out(f"[+] Update available: v{before} -> v{latest_version}")
-            elif _parse_version(latest_version) == _parse_version(before):
-                out(f"[+] Already up to date: v{before} is the latest release.")
-            else:
-                out(f"[+] This copy (v{before}) is newer than the latest "
-                    f"release (v{latest_version}); not downgrading.")
-            out(f"    Latest release: {url}")
-        else:
-            out(f"[+] Latest releases: {GITHUB_URL}/releases")
-    except Exception:
+
+    # Not a git clone (e.g. downloaded ZIP or single file): report the
+    # latest release and link; never overwrite this copy automatically.
+    if release_error or latest is None:
         out("[!] Could not reach GitHub to check the latest release.")
-        out(f"    Check manually: {GITHUB_URL}/releases")
-        out("    This copy was not installed with git, so it cannot auto-update.")
+        out(f"    This copy is v{VERSION}. Check for a newer release at:")
+        out(f"    {RELEASES_URL}")
         return 1
+    if latest == current:
+        out(f"[+] Already up to date: v{VERSION} is the latest release.")
+    else:
+        out(f"[+] A newer FlareTracer release is available: "
+            f"v{VERSION} -> v{latest_version}")
+    out(f"    Latest release: {latest_url}")
     out("    This copy was not installed with git, so it cannot auto-update.")
-    out(f"    Download the newest version from {GITHUB_URL}/releases")
     out("    Tip: next time use 'git clone' and updates are one command:")
+    out(f"         git clone {GITHUB_URL}.git")
     out("         python flaretracer.py --update")
     return 0
 
@@ -2906,82 +2096,55 @@ def run_update(repo_dir: Optional[Path] = None, runner=subprocess.run,
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="flaretracer",
-        description=f"FlareTracer v{VERSION} - Passive-first Cloudflare origin candidate discovery and authorized verification",
-        epilog=("API keys and secrets are read from environment variables only: "
-                "SHODAN_KEY, CENSYS_TOKEN, SECURITYTRAILS_KEY, DNSDUMPSTER_KEY, "
-                "FLARETRACER_SIGN_KEY (for --sign), FLARETRACER_WEBHOOK_URL "
-                "(for --webhook). There are no flags for secret values, because "
-                "flags leak into shell history and process listings. "
-                "--help/--version/--update/--self-test need no third-party packages."),
+        description=f"FlareTracer v{VERSION} — Universal Cloudflare Origin Discovery + Multi-CDN/WAF/SNI Verification",
+        epilog=("Optional API keys are read from environment variables only: "
+                "SHODAN_KEY, CENSYS_TOKEN, SECURITYTRAILS_KEY. There are no "
+                "command-line key flags, because flag values leak into shell "
+                "history and process listings."),
     )
-    p.add_argument("--update", action="store_true",
-                   help="Update FlareTracer from github.com/huzaifa818/FlareTracer and exit")
     p.add_argument("-t", "--target", action="append", help="Target domain (repeatable)")
-    p.add_argument("--targets-file", help="File with one target domain per line")
     p.add_argument("--confirm-scope", action="store_true", help="Confirm authorization")
     p.add_argument("--scope-file", help="Allowlist file of authorized root domains")
     p.add_argument("--active", action="store_true",
-                   help="Enable active SNI/HTML/SSL/Favicon/WAF verification "
-                        "(direct-IP checks; refused with --tor)")
-    p.add_argument("--ports", action="store_true",
-                   help="Check common ports during active verification (refused with --tor)")
-    p.add_argument("--scan-neighbors", action="store_true",
-                   help="Scan /24 neighbors of confirmed origins (refused with --tor)")
-    p.add_argument("--js-recon", action="store_true",
-                   help="Enable JS Recon (fetch JS assets and extract endpoints/subdomains)")
-    p.add_argument("--profile", choices=list(PROFILES.keys()), default="researcher",
-                   help="Scan profile")
-    p.add_argument("--resolve-subdomains", action="store_true",
-                   help="Expand with DNS wordlist (wildcard answers filtered)")
-    p.add_argument("--wordlist", help="Custom wordlist")
-    p.add_argument("--workers", type=int, default=DEFAULT_THREADS,
-                   help=f"Concurrent workers (1-{MAX_WORKERS}, default {DEFAULT_THREADS})")
-    p.add_argument("--batch-concurrency", type=int, default=1,
-                   help=f"Parallel targets in batch mode (1-{MAX_BATCH_CONCURRENCY})")
-    p.add_argument("--output", choices=("text", "json", "html", "csv", "sarif", "md", "pdf", "nuclei"),
-                   default="text")
+                   help="Enable active Host-header/SNI/HTML/SSL/Favicon/WAF verification on non-CDN candidate IPs")
+    p.add_argument("--ports", action="store_true", help="Check common ports during active verification")
+    p.add_argument("--resolve-subdomains", action="store_true", help="Expand with DNS wordlist")
+    p.add_argument("--wordlist", help="Custom wordlist for subdomain expansion")
+    p.add_argument("--workers", type=int, default=DEFAULT_THREADS, help="Concurrent DNS workers")
+    p.add_argument("--output", choices=("text", "json", "html", "csv", "sarif", "md"), default="text")
     p.add_argument("--output-file", help="Output file path")
-    p.add_argument("--ci", action="store_true",
-                   help="CI mode: quiet output, SARIF artifact, GitHub annotations")
-    p.add_argument("--sign", action="store_true",
-                   help="Sign report with ed25519 (key from FLARETRACER_SIGN_KEY env var)")
-    p.add_argument("--webhook", action="store_true",
-                   help="Send scan summary to the webhook in FLARETRACER_WEBHOOK_URL env var")
-    p.add_argument("--plugin-dir", help="Directory containing plugin .py files with fetch(domain)")
-    p.add_argument("--no-asn", dest="asn", action="store_false")
+    p.add_argument("--no-asn", dest="asn", action="store_false", help="Skip ASN lookups")
     p.set_defaults(asn=True)
-    p.add_argument("--shodan-internetdb", action="store_true", default=True)
+    p.add_argument("--shodan-internetdb", action="store_true", default=True,
+                   help="Query Shodan InternetDB (free, no key) for open ports/hostnames")
     p.add_argument("--no-shodan-internetdb", dest="shodan_internetdb", action="store_false")
-    # Secrets: environment only, deliberately no value flags.
+    # API keys are environment-only (see epilog): deliberately no
+    # --shodan-key / --censys-token / --securitytrails-key flags.
     p.set_defaults(
         censys_token=os.environ.get("CENSYS_TOKEN"),
         shodan_key=os.environ.get("SHODAN_KEY"),
         securitytrails_key=os.environ.get("SECURITYTRAILS_KEY"),
-        dnsdumpster_key=os.environ.get("DNSDUMPSTER_KEY"),
     )
-    p.add_argument("--tor", action="store_true",
-                   help="Route web requests through Tor SOCKS5 (remote DNS; "
-                        "DNS via DNS-over-HTTPS through Tor). Direct-IP/SNI/port/"
-                        "neighbour checks are refused in Tor mode.")
-    p.add_argument("--no-verify-ssl", action="store_true")
-    p.add_argument("--stealth", action="store_true")
+    p.add_argument("--tor", action="store_true", help="Route public-source requests through local Tor")
+    p.add_argument("--no-verify-ssl", action="store_true", help="Disable TLS verification")
+    p.add_argument("--stealth", action="store_true", help="Add random delays & rotate User-Agent")
     p.add_argument("--refresh-cf-ranges", "--update-ranges", dest="refresh_cf_ranges",
                    action="store_true",
-                   help="Force a fresh download of Cloudflare IP ranges "
-                        "(cache normally refreshes after 7 days; "
-                        "--update-ranges is a legacy alias)")
-    p.add_argument("--no-cache", action="store_true")
+                   help="Force refresh Cloudflare CIDRs (--update-ranges is a legacy alias)")
+    p.add_argument("--update", action="store_true",
+                   help="Update FlareTracer from the official GitHub releases "
+                        f"({GITHUB_REPO}) and exit; use it on its own")
     p.add_argument("--no-color", action="store_true",
-                   help="Plain output without colours (also honours NO_COLOR)")
+                   help="Plain output: no colours, panels or table drawing")
+    p.add_argument("--no-cache", action="store_true", help="Do not save scan history to SQLite")
     p.add_argument("--debug", action="store_true")
     p.add_argument("--quiet", action="store_true")
-    p.add_argument("--self-test", action="store_true")
+    p.add_argument("--self-test", action="store_true", help="Run built-in unit tests and exit")
     p.add_argument("--version", action="version", version=f"FlareTracer {VERSION}")
     return p
 
 
 def run_self_test() -> int:
-    assert VERSION == "5.0.2"
     assert strip_wildcard("*.example.com") == "example.com"
     assert is_subdomain_of("api.example.com", "example.com")
     assert not is_subdomain_of("notexample.com", "example.com")
@@ -2991,129 +2154,75 @@ def run_self_test() -> int:
     assert _decode_chunked(b"5\r\nhello\r\n0\r\n\r\n") == b"hello"
     cdn_ok, name = fingerprint_cdn_from_headers({"Server": "cloudflare", "CF-RAY": "abc"})
     assert cdn_ok and name == "Cloudflare"
-    assert clean_names(["ok.example.com", "bad name.example.com", 42, "evil.com"],
-                       "example.com") == ["ok.example.com"]
-    assert validate_plugin_result("bogus", "example.com")[0] == []
-    assert normalize_candidate({"ip": "8.8.8.8", "score": "x"})["score"] == 0.0
-    assert normalize_candidate({"ip": "not-an-ip"}) is None
-    assert "hunter2secret" not in _redact("Authorization: Bearer hunter2secret")
-    assert _parse_version("v5.0.2") > _parse_version("5.0.0")
+    cdn_ok2, name2 = fingerprint_cdn_from_headers({"Server": "hcdn", "x-hcdn-request-id": "123"})
+    assert cdn_ok2 and "Hostinger" in name2
+    cdn_ok3, name3 = fingerprint_cdn_from_headers({"Server": "LiteSpeed"})
+    assert not cdn_ok3 and "LiteSpeed" in name3
+    assert VERSION == "4.3.2"
+    assert _parse_version("v4.3.2") == (4, 3, 2)
+    assert _parse_version("not-a-version") is None
+    assert clean_names(["api.example.com", "evil\r\nInjected: x.example.com",
+                        "notexample.com"], "example.com") == ["api.example.com"]
+    assert _csv_safe("=cmd") == "'=cmd"
     console.print(f"[bold green]✓ Self-test passed (v{VERSION}).[/bold green]")
     return 0
 
 
 def load_scope(path: Optional[str]) -> List[str]:
-    """Authorized root domains from a scope file.
-
-    A missing or empty scope file is a clear error, never silently
-    treated as "no restriction".
-    """
     if not path:
         return []
-    scope_path = Path(path)
-    if not scope_path.is_file():
-        raise ValueError(f"Scope file not found: {path}")
-    entries: List[str] = []
-    for lineno, line in enumerate(
-            scope_path.read_text(encoding="utf-8").splitlines(), start=1):
-        item = line.split("#", 1)[0].strip()
-        if not item:
-            continue
-        try:
-            entries.append(normalize_domain(item))
-        except ValueError as exc:
-            raise ValueError(f"Scope file {path} line {lineno}: {exc}") from exc
-    if not entries:
-        raise ValueError(f"Scope file is empty: {path} "
-                         "(add at least one authorized root domain, "
-                         "one per line)")
-    return entries
+    return [normalize_domain(l.split("#", 1)[0].strip())
+            for l in Path(path).read_text(encoding="utf-8").splitlines()
+            if l.split("#", 1)[0].strip()]
 
 
 def _sigint(sig: int, frame: Any) -> None:
-    console.print("\n[yellow]Interrupted.[/yellow]")
+    console.print("\n[yellow]Interrupted by user.[/yellow]")
     sys.exit(130)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    global _DEBUG, _QUIET, _STEALTH, _CI
+    global _DEBUG, _QUIET, _STEALTH
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv in (["update"], ["--update"]):
-        return run_update()
     parser = build_parser()
-    if "update" in argv or "--update" in argv:
+    # --help / --version are handled by argparse during parse_args, and
+    # --update / --self-test run before the dependency check below, so
+    # all four work with no third-party packages installed.
+    if "--update" in argv or "update" in argv:
+        update_tokens = [a for a in argv if a in ("--update", "update")]
+        if len(update_tokens) == 1 and set(argv) <= {"--update", "update", "--no-color"}:
+            return run_update()
         parser.error("--update must be used on its own: "
                      "python flaretracer.py --update")
     args = parser.parse_args(argv)
-    _configure_console(stderr=False, no_color=bool(getattr(args, "no_color", False)))
+    set_no_color(args.no_color)
     if args.self_test:
         return run_self_test()
-    if not 1 <= args.workers <= MAX_WORKERS:
-        parser.error(f"--workers must be between 1 and {MAX_WORKERS}.")
-    if not 1 <= args.batch_concurrency <= MAX_BATCH_CONCURRENCY:
-        parser.error(f"--batch-concurrency must be between 1 and {MAX_BATCH_CONCURRENCY}.")
-    if not args.target and not args.targets_file:
-        parser.error("provide -t/--target or --targets-file")
+    if not args.target:
+        parser.error("the following arguments are required: -t/--target")
     if not args.confirm_scope:
-        parser.error("--confirm-scope is required")
-    if args.tor and (args.active or args.ports or args.scan_neighbors):
-        parser.error("--tor cannot be combined with --active/--ports/"
-                     "--scan-neighbors: direct-IP/SNI/port/neighbour checks "
-                     "cannot go through Tor and would leak outside it. "
-                     "Remove --tor for active checks, or drop the active "
-                     "flags for a passive Tor scan.")
-    if args.webhook and not os.environ.get("FLARETRACER_WEBHOOK_URL"):
-        parser.error("--webhook needs FLARETRACER_WEBHOOK_URL set in the "
-                     "environment (the URL is a secret, so there is no flag for it).")
-    for secret in (args.censys_token, args.shodan_key, args.securitytrails_key,
-                   args.dnsdumpster_key, os.environ.get("FLARETRACER_SIGN_KEY"),
-                   os.environ.get("FLARETRACER_WEBHOOK_URL")):
-        _register_secret(secret)
-    _DEBUG = args.debug
-    _QUIET = args.quiet or args.ci
-    _STEALTH = args.stealth
-    _CI = args.ci
-    # Machine-readable report on stdout: every diagnostic (banner, logs,
-    # progress, warnings) goes to stderr so stdout stays parseable.
-    machine_stdout = args.output in ("json", "sarif", "csv", "md", "nuclei",
-                                     "html", "pdf") and not args.output_file
-    _configure_console(stderr=machine_stdout,
-                       no_color=bool(getattr(args, "no_color", False)))
-    signal.signal(signal.SIGINT, _sigint)
-    try:
-        allowed = load_scope(args.scope_file)
-        targets = [normalize_domain(t) for t in (args.target or [])]
-        if args.targets_file:
-            targets_path = Path(args.targets_file)
-            if not targets_path.is_file():
-                raise ValueError(f"Targets file not found: {args.targets_file}")
-            for line in targets_path.read_text(encoding="utf-8").splitlines():
-                item = line.split("#", 1)[0].strip()
-                if item:
-                    targets.append(normalize_domain(item))
-            if not targets:
-                raise ValueError(f"Targets file is empty: {args.targets_file}")
-        targets = list(dict.fromkeys(targets))
-        if len(targets) > MAX_TARGETS:
-            parser.error(f"At most {MAX_TARGETS} targets may be assessed in one run.")
-        for t in targets:
-            if allowed and not any(is_subdomain_of(t, root) for root in allowed):
-                raise ValueError(f"{t} outside scope allowlist.")
-        if args.wordlist:
-            if not Path(args.wordlist).is_file():
-                raise ValueError(f"Wordlist file not found: {args.wordlist}")
-            if not Path(args.wordlist).read_text(
-                    encoding="utf-8", errors="ignore").strip():
-                raise ValueError(f"Wordlist file is empty: {args.wordlist}")
-    except (ValueError, OSError) as exc:
-        parser.error(_redact(str(exc)))
-        return 2
-    if requests is None or dns is None:
-        print("[!] Missing dependencies for scanning. Install them with: "
-              "pip install -r requirements.txt", file=sys.stderr)
-        print("    (--help, --version, --update and --self-test work without them.)",
+        parser.error("the following arguments are required: --confirm-scope")
+    if not 1 <= args.workers <= 100:
+        parser.error("--workers must be between 1 and 100.")
+    if args.output_file and args.output == "text":
+        parser.error("--output-file needs a file format: "
+                     "--output json|html|csv|sarif|md")
+    if args.wordlist and not Path(args.wordlist).is_file():
+        parser.error(f"--wordlist file not found: {args.wordlist}")
+    if _MISSING_DEPS:
+        print("[!] Missing dependencies: " + ", ".join(_MISSING_DEPS),
               file=sys.stderr)
+        print("    Install them with: pip install -r requirements.txt",
+              file=sys.stderr)
+        print("    (--help, --version, --update and --self-test work "
+              "without them.)", file=sys.stderr)
         return 2
+    _DEBUG = args.debug
+    # A machine-readable report written to stdout must be the only thing
+    # on stdout: suppress banner/progress/log lines for that case.
+    _QUIET = args.quiet or (args.output != "text" and not args.output_file)
+    _STEALTH = args.stealth
+    signal.signal(signal.SIGINT, _sigint)
     if not _QUIET:
         console.print(f"[bold red]{escape(BANNER)}[/bold red]")
         console.print("[bold red]LEGAL:[/bold red] Authorized security testing only.\n")
@@ -3122,96 +2231,49 @@ def main(argv: Optional[List[str]] = None) -> int:
         warn("SSL verification disabled.")
     if args.tor:
         if not configure_tor():
-            error("Tor failed.")
+            error("Tor failed — aborting.")
             return 2
-        success("Tor routing enabled (SOCKS5, remote DNS; DNS via DoH through Tor).")
+        success("Tor routing enabled.")
+    try:
+        allowed = load_scope(args.scope_file)
+        targets = [normalize_domain(t) for t in args.target]
+        for t in targets:
+            if allowed and not any(is_subdomain_of(t, root) for root in allowed):
+                raise ValueError(f"{t} is outside --scope-file allowlist.")
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+        return 2
     cidrs = load_cf_ranges(force_update=args.refresh_cf_ranges)
     if not cidrs:
         error("Cloudflare CIDRs unavailable.")
         return 2
-    profile = PROFILES[args.profile]
-    plugins = load_plugins(args.plugin_dir)
-
     reports: List[ScanReport] = []
-    if args.batch_concurrency > 1 and len(targets) > 1:
-        def one(t: str):
-            try:
-                return scan_domain(t, cidrs, args, profile, plugins)
-            except Exception as exc:
-                error(f"{t}: {type(exc).__name__}: {exc}")
-                debug_exc(exc, t)
-                return None
-        with cf.ThreadPoolExecutor(max_workers=args.batch_concurrency) as ex:
-            for rep in ex.map(one, targets):
-                if rep:
-                    reports.append(rep)
-    else:
-        for t in targets:
-            try:
-                reports.append(scan_domain(t, cidrs, args, profile, plugins))
-            except Exception as exc:
-                error(f"{t}: {type(exc).__name__}: {exc}")
-                debug_exc(exc, t)
+    for t in targets:
+        try:
+            reports.append(scan_domain(t, cidrs, args))
+        except Exception as exc:
+            error(f"{t}: {type(exc).__name__}: {exc}")
+            debug_exc(exc, t)
     if not reports:
         return 2
-    reports = [normalize_report(r) for r in reports]
-
-    try:
-        if args.output == "json":
-            out: Any = json.dumps({"tool": "FlareTracer", "version": VERSION,
-                                   "reports": [report_to_dict(r) for r in reports]},
-                                  indent=2)
-        elif args.output == "html":
-            out = render_html(reports)
-        elif args.output == "csv":
-            out = render_csv(reports)
-        elif args.output == "sarif":
-            out = render_sarif(reports)
-        elif args.output == "nuclei":
-            out = render_nuclei(reports)
-        elif args.output == "md":
-            out = render_markdown(reports)
-        elif args.output == "pdf":
-            out = render_pdf(reports)
-        else:
-            render_cli(reports)
-            out = render_text(reports) if (args.output_file or args.sign) else ""
-    except RuntimeError as exc:
-        error(str(exc))
-        return 2
-
-    if args.sign:
-        try:
-            sig = sign_data(out if isinstance(out, bytes) else str(out).encode("utf-8"))
-        except RuntimeError as exc:
-            error(str(exc))
-            return 2
-        sig_path = (args.output_file or "report") + ".sig"
-        write_output(sig_path, sig)
-        success(f"Report signature saved to {sig_path}")
-
+    if args.output == "json":
+        out = json.dumps({"reports": [report_to_dict(r) for r in reports]}, indent=2)
+    elif args.output == "html":
+        out = render_html(reports)
+    elif args.output == "csv":
+        out = render_csv(reports)
+    elif args.output == "sarif":
+        out = render_sarif(reports)
+    elif args.output == "md":
+        out = render_markdown(reports)
+    else:
+        render_cli(reports)
+        out = ""
     if args.output_file and out:
         write_output(args.output_file, out)
         success(f"Saved {args.output.upper()} report to {args.output_file}")
-    elif out and args.output != "text":
-        if isinstance(out, bytes):
-            # Binary (PDF) goes to stdout as bytes; diagnostics are on stderr.
-            sys.stdout.buffer.write(out)
-            sys.stdout.buffer.flush()
-        else:
-            sys.stdout.write(out if out.endswith("\n") else out + "\n")
-            sys.stdout.flush()
-
-    if args.webhook:
-        send_webhook(None, reports)
-
-    if args.ci:
-        stream = sys.stderr if machine_stdout else sys.stdout
-        for r in reports:
-            for c in r.potential_origins[:5]:
-                print(f"::warning title=Origin Exposure::{r.target} -> {c.get('ip', '')} "
-                      f"({c.get('classification')}, score={c.get('score')}%)",
-                      file=stream)
+    elif out:
+        print(out)
     return 0 if any(r.potential_origins for r in reports) else 1
 
 

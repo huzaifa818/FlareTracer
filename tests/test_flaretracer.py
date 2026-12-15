@@ -1,487 +1,411 @@
-"""Focused tests for FlareTracer v5.0.2 consolidation fixes.
+"""Focused tests for the FlareTracer v4.3.2 consolidation stage.
 
-Network and git are mocked; no target is scanned.
+Covers: dependency-free --version/--help/--update/--self-test,
+environment-only API keys (value flags rejected), --no-color and
+--refresh-cf-ranges/--update-ranges parsing, update safety (official
+remote, clean tracked tree, fast-forward only, never downgrade), and
+version/branding consistency. Network and git are mocked; no target
+is ever scanned.
 """
 import importlib.util
 import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
-STAGE = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location("flaretracer", STAGE / "flaretracer.py")
-ft = importlib.util.module_from_spec(spec)
-sys.modules["flaretracer"] = ft
-spec.loader.exec_module(ft)
+STAGE_DIR = Path(__file__).resolve().parents[1]
+SCRIPT = STAGE_DIR / "flaretracer.py"
 
 
-@pytest.fixture(autouse=True)
-def reset_globals():
-    ft._TOR_MODE = False
-    ft._PROXIES = None
-    ft._tor_warned.clear()
-    ft._SECRET_VALUES.clear()
-    ft._DEBUG = False
-    ft._QUIET = True
-    ft._configure_console(stderr=False, no_color=True)
-    yield
-    ft._TOR_MODE = False
-    ft._PROXIES = None
-    ft._configure_console(stderr=False, no_color=False)
+def load_module():
+    spec = importlib.util.spec_from_file_location("flaretracer_stage", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses need the module registered
+    spec.loader.exec_module(module)
+    return module
 
 
-def weird_report():
-    return ft.ScanReport(
-        target="example.com", generated_at="2026-12-15T00:00:00+00:00",
-        target_ips=["93.184.216.34", "bogus", 42], behind_cdn="yes",
-        cdn_type=None, waf_notes=123, favicon="not-a-dict",
-        js_endpoints="https://example.com/api",
-        neighbor_ips=[{"ip": "93.184.216.35"}, {"ip": "nope"}, "junk",
-                      {"ip": "93.184.216.36", "score": "high",
-                       "sources": "dns", "open_ports": ["443", "x", 99999]}],
-        source_status={"crt.sh": "ok", "x": {"status": 1}},
-        resolved_subdomains=[{"host": "www.example.com", "ip": "93.184.216.34"},
-                             {"host": "bad host", "ip": "1.2.3.4"}, "junk"],
-        candidates=[{"ip": "93.184.216.34", "score": None}],
-        potential_origins=[{"ip": "93.184.216.35", "score": "88",
-                            "classification": "POTENTIAL_ORIGIN"}],
-        verified_origins=[], new_origins_alert=["93.184.216.35", "junk"],
+ft = load_module()
+
+# Runner that blocks every third-party dependency, then executes the
+# script as __main__ with the given argv. Proves the dependency-free
+# commands work even on a machine where the packages happen to exist.
+BLOCKER = r"""
+import importlib.abc, runpy, sys
+BLOCKED = {"dns", "requests", "urllib3", "rich", "socks"}
+class Blocker(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in BLOCKED:
+            raise ImportError(f"blocked dependency: {name}")
+        return None
+sys.meta_path.insert(0, Blocker())
+for name in list(sys.modules):
+    if name.split(".")[0] in BLOCKED:
+        del sys.modules[name]
+script, argv = sys.argv[1], sys.argv[2:]
+sys.argv = [script] + argv
+runpy.run_path(script, run_name="__main__")
+"""
+
+
+def run_blocked(*argv, env_extra=None):
+    env = dict(os.environ)
+    env.pop("NO_COLOR", None)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        [sys.executable, "-c", BLOCKER, str(SCRIPT), *argv],
+        capture_output=True, text=True, timeout=60, env=env,
     )
 
 
-# --- branding / version / env-only secrets ---------------------------------
+# ---------------------------------------------------------------- version
 
-def test_version_and_branding():
-    assert ft.VERSION == "5.0.2"
+def test_version_is_exactly_4_3_2_everywhere():
+    assert ft.VERSION == "4.3.2"
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert source.count('VERSION = "4.3.2"') == 1
+    assert "v4.3.2" in ft.BANNER
+    assert "FlareTracePro" not in source
+    assert "flaretracepro" not in source
     assert ft.GITHUB_REPO == "huzaifa818/FlareTracer"
-    text = (STAGE / "flaretracer.py").read_text()
-    assert "FlareTracePro" not in text
-    assert "5.0.1" not in text
-    assert "https://github.com/huzaifa818/FlareTracer" in text
+    assert ft.GITHUB_URL == "https://github.com/huzaifa818/FlareTracer"
 
 
-def test_no_secret_value_flags():
-    help_text = ft.build_parser().format_help()
-    for flag in ("--shodan-key", "--censys-token", "--securitytrails-key",
-                 "--dnsdumpster-key", "--sign-key", "--webhook-url"):
-        assert flag not in help_text
-    for env in ("SHODAN_KEY", "CENSYS_TOKEN", "SECURITYTRAILS_KEY",
-                "DNSDUMPSTER_KEY", "FLARETRACER_SIGN_KEY",
-                "FLARETRACER_WEBHOOK_URL"):
-        assert env in help_text
-    with pytest.raises(SystemExit):
-        ft.build_parser().parse_args(["--shodan-key", "x"])
-
-
-def test_env_keys_picked_up(monkeypatch):
-    monkeypatch.setenv("SHODAN_KEY", "shodan-env-value")
-    monkeypatch.setenv("DNSDUMPSTER_KEY", "dd-env-value")
-    args = ft.build_parser().parse_args(["-t", "example.com", "--confirm-scope"])
-    assert args.shodan_key == "shodan-env-value"
-    assert args.dnsdumpster_key == "dd-env-value"
-
-
-def test_refresh_and_no_color_flags():
-    args = ft.build_parser().parse_args(
-        ["-t", "example.com", "--confirm-scope", "--refresh-cf-ranges", "--no-color"])
-    assert args.refresh_cf_ranges and args.no_color
-    alias = ft.build_parser().parse_args(
-        ["-t", "example.com", "--confirm-scope", "--update-ranges"])
-    assert alias.refresh_cf_ranges
-
-
-# --- dependency-free help/version/update/self-test --------------------------
-
-def _run_without_deps(tmp_path, *argv):
-    stubs = tmp_path / "stubs"
-    stubs.mkdir(exist_ok=True)
-    for mod in ("dns", "requests", "urllib3", "rich", "socks"):
-        (stubs / f"{mod}.py").write_text("raise ImportError('blocked for test')\n")
-    env = dict(os.environ, PYTHONPATH=str(stubs))
-    return subprocess.run([sys.executable, str(STAGE / "flaretracer.py"), *argv],
-                          capture_output=True, text=True, env=env, timeout=60)
-
-
-def test_dependency_free_version_help_selftest(tmp_path):
-    version = _run_without_deps(tmp_path, "--version")
-    assert version.returncode == 0 and "FlareTracer 5.0.2" in version.stdout
-    help_run = _run_without_deps(tmp_path, "--help")
-    assert help_run.returncode == 0 and "--update" in help_run.stdout
-    selftest = _run_without_deps(tmp_path, "--self-test")
-    assert selftest.returncode == 0 and "Self-test passed (v5.0.2)" in selftest.stdout
-
-
-# --- --update ---------------------------------------------------------------
-
-class FakeGit:
-    def __init__(self, remote="https://github.com/huzaifa818/FlareTracer.git",
-                 status="", pull_rc=0):
-        self.remote, self.status, self.pull_rc = remote, status, pull_rc
-        self.calls = []
-
-    def __call__(self, cmd, **kw):
-        self.calls.append(cmd)
-        joined = " ".join(cmd)
-        class R:
-            returncode = 0
-            stdout = ""
-            stderr = ""
-        r = R()
-        if "get-url" in joined:
-            r.stdout = self.remote + "\n"
-        elif "status" in joined:
-            r.stdout = self.status
-        elif "rev-parse" in joined:
-            r.stdout = "abc1234\n"
-        elif "pull" in joined:
-            r.returncode = self.pull_rc
-            r.stdout = "Already up to date.\n"
-        return r
-
-
-def test_update_git_clean_ff_only(tmp_path):
-    (tmp_path / ".git").mkdir()
-    (tmp_path / "flaretracer.py").write_text('VERSION = "5.0.2"\n')
-    git = FakeGit()
-    out = []
-    assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 0
-    pull = [c for c in git.calls if "pull" in c][0]
-    assert "--ff-only" in pull
-    assert any("Already up to date: v5.0.2" in line for line in out)
-
-
-def test_update_git_dirty_refused(tmp_path):
-    (tmp_path / ".git").mkdir()
-    git = FakeGit(status=" M flaretracer.py\n")
-    out = []
-    assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 1
-    assert not any("pull" in c for c in git.calls)
-    assert any("local changes" in line for line in out)
-
-
-def test_update_git_wrong_remote_refused(tmp_path):
-    (tmp_path / ".git").mkdir()
-    git = FakeGit(remote="https://github.com/someone/else.git")
-    out = []
-    assert ft.run_update(repo_dir=tmp_path, runner=git, out=out.append) == 1
-    assert not any("pull" in c for c in git.calls)
-
-
-def test_update_non_git_newer_and_no_downgrade(tmp_path):
-    out = []
-    rc = ft.run_update(repo_dir=tmp_path, out=out.append, fetcher=lambda: {
-        "tag_name": "v9.9.9", "html_url": "https://github.com/huzaifa818/FlareTracer/releases/tag/v9.9.9"})
-    assert rc == 0
-    assert any("Update available: v5.0.2 -> v9.9.9" in line for line in out)
-    out = []
-    rc = ft.run_update(repo_dir=tmp_path, out=out.append, fetcher=lambda: {
-        "tag_name": "v3.2.2", "html_url": "https://github.com/huzaifa818/FlareTracer/releases/tag/v3.2.2"})
-    assert rc == 0
-    assert any("not downgrading" in line for line in out)
-
-
-# --- neighbor/report normalization ------------------------------------------
-
-def test_all_renderers_survive_weird_shapes():
-    reports = [weird_report()]
-    assert "93.184.216.35" in ft.render_text(reports)
-    data = json.loads(json.dumps(ft.report_to_dict(weird_report())))
-    assert data["tool"] == "FlareTracer" and data["version"] == "5.0.2"
-    assert [n["ip"] for n in data["neighbor_ips"]] == ["93.184.216.35", "93.184.216.36"]
-    html_out = ft.render_html([weird_report()])
-    assert "FLARETRACER v5.0.2" in html_out
-    sarif = json.loads(ft.render_sarif([weird_report()]))
+def test_report_branding_and_information_uri():
+    report = ft.ScanReport(
+        target="example.com", generated_at="2026-12-15T00:00:00+00:00",
+        target_ips=["192.0.2.1"], behind_cdn=True, cdn_type="Cloudflare",
+        waf_notes="", favicon={}, source_status={}, resolved_subdomains=[],
+        candidates=[], potential_origins=[], verified_origins=[],
+        new_origins_alert=[],
+    )
+    data = ft.report_to_dict(report)
+    assert data["tool"] == "FlareTracer"
+    assert data["version"] == "4.3.2"
+    sarif = json.loads(ft.render_sarif([report]))
     driver = sarif["runs"][0]["tool"]["driver"]
     assert driver["name"] == "FlareTracer"
+    assert driver["version"] == "4.3.2"
     assert driver["informationUri"] == "https://github.com/huzaifa818/FlareTracer"
-    assert "flaretracer-origin-exposure" in ft.render_nuclei([weird_report()])
-    assert "# FlareTracer v5.0.2" in ft.render_markdown([weird_report()])
-    assert "93.184.216.34" in ft.render_csv([weird_report()])
+    assert ft.render_markdown([report]).startswith("# FlareTracer v4.3.2 Report")
+    html = ft.render_html([report])
+    assert "<title>FlareTracer Report</title>" in html
+    assert "FLARETRACER v4.3.2" in html
+
+
+# ------------------------------------------------- dependency-free commands
+
+def test_version_without_dependencies():
+    result = run_blocked("--version")
+    assert result.returncode == 0
+    assert result.stdout.strip() == "FlareTracer 4.3.2"
+
+
+def test_help_without_dependencies():
+    result = run_blocked("--help")
+    assert result.returncode == 0
+    for expected in ("--update", "--no-color", "--refresh-cf-ranges",
+                     "--update-ranges", "SHODAN_KEY", "CENSYS_TOKEN",
+                     "SECURITYTRAILS_KEY", "huzaifa818/FlareTracer"):
+        assert expected in result.stdout
+    for forbidden in ("--shodan-key", "--censys-token", "--securitytrails-key"):
+        assert forbidden not in result.stdout
+
+
+def test_self_test_without_dependencies():
+    result = run_blocked("--self-test")
+    assert result.returncode == 0
+    assert "Self-test passed (v4.3.2)" in result.stdout
+
+
+def test_scan_without_dependencies_fails_with_guidance():
+    result = run_blocked("-t", "example.com", "--confirm-scope")
+    assert result.returncode == 2
+    assert "pip install -r requirements.txt" in result.stderr
+
+
+# ------------------------------------------------------- env-only API keys
+
+@pytest.mark.parametrize("flag", ["--shodan-key", "--censys-token",
+                                  "--securitytrails-key"])
+def test_api_key_value_flags_are_rejected(flag):
+    result = run_blocked(flag, "secret-value", "-t", "example.com",
+                         "--confirm-scope")
+    assert result.returncode == 2
+    assert "unrecognized arguments" in result.stderr
+    assert "secret-value" not in result.stdout
+
+
+def test_api_keys_come_from_environment_only(monkeypatch):
+    monkeypatch.setenv("SHODAN_KEY", "shodan-from-env")
+    monkeypatch.setenv("CENSYS_TOKEN", "censys-from-env")
+    monkeypatch.setenv("SECURITYTRAILS_KEY", "st-from-env")
+    args = ft.build_parser().parse_args([])
+    assert args.shodan_key == "shodan-from-env"
+    assert args.censys_token == "censys-from-env"
+    assert args.securitytrails_key == "st-from-env"
+
+
+def test_api_keys_default_to_none_without_environment(monkeypatch):
+    for name in ("SHODAN_KEY", "CENSYS_TOKEN", "SECURITYTRAILS_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    args = ft.build_parser().parse_args([])
+    assert args.shodan_key is None
+    assert args.censys_token is None
+    assert args.securitytrails_key is None
+
+
+# ------------------------------------------------------------ flag parsing
+
+def test_no_color_and_refresh_cf_ranges_flags():
+    args = ft.build_parser().parse_args(["--no-color", "--refresh-cf-ranges"])
+    assert args.no_color is True
+    assert args.refresh_cf_ranges is True
+    alias = ft.build_parser().parse_args(["--update-ranges"])
+    assert alias.refresh_cf_ranges is True
+
+
+def test_plain_console_strips_markup_and_colour(capsys):
+    console = ft._PlainConsole()
+    console.print("[bold red]FlareTracer[/bold red] v4.3.2")
+    console.rule("[bold blue]Scanning[/bold blue]")
+    out = capsys.readouterr().out
+    assert out == "FlareTracer v4.3.2\n--- Scanning ---\n"
+    assert "\x1b[" not in out
+
+
+def test_update_must_be_used_on_its_own(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        ft.main(["--update", "-t", "example.com"])
+    assert excinfo.value.code == 2
+    assert "--update must be used on its own" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ update
+
+def release(tag, url=None):
+    return {"tag_name": tag,
+            "html_url": url or f"https://github.com/huzaifa818/FlareTracer/releases/tag/{tag}"}
+
+
+def test_update_non_git_reports_newer_release(tmp_path):
+    lines = []
+    rc = ft.run_update(tmp_path, fetcher=lambda: release("v9.9.9"),
+                       out=lines.append)
+    text = "\n".join(lines)
+    assert rc == 0
+    assert "v4.3.2 -> v9.9.9" in text
+    assert "https://github.com/huzaifa818/FlareTracer/releases/tag/v9.9.9" in text
+    assert "cannot auto-update" in text
+
+
+def test_update_non_git_up_to_date(tmp_path):
+    lines = []
+    rc = ft.run_update(tmp_path, fetcher=lambda: release("v4.3.2"),
+                       out=lines.append)
+    assert rc == 0
+    assert "Already up to date: v4.3.2" in "\n".join(lines)
+
+
+def test_update_never_downgrades(tmp_path):
+    lines = []
+    rc = ft.run_update(tmp_path, fetcher=lambda: release("v3.2.2"),
+                       out=lines.append)
+    text = "\n".join(lines)
+    assert rc == 0
+    assert "newer than the latest release" in text
+    assert "never downgrades" in text
+
+
+def test_update_non_git_network_failure(tmp_path):
+    def boom():
+        raise OSError("no network")
+    lines = []
+    rc = ft.run_update(tmp_path, fetcher=boom, out=lines.append)
+    text = "\n".join(lines)
+    assert rc == 1
+    assert "Could not reach GitHub" in text
+    assert "https://github.com/huzaifa818/FlareTracer/releases" in text
+
+
+def test_update_rejects_untrusted_release_url(tmp_path):
+    lines = []
+    rc = ft.run_update(
+        tmp_path,
+        fetcher=lambda: release("v9.9.9", url="https://evil.example/x"),
+        out=lines.append)
+    text = "\n".join(lines)
+    assert rc == 0
+    assert "evil.example" not in text
+    assert "https://github.com/huzaifa818/FlareTracer/releases/tag/v9.9.9" in text
+
+
+class FakeGit:
+    """Mocked git runner recording every command it is asked to run."""
+
+    def __init__(self, remote="https://github.com/huzaifa818/FlareTracer.git",
+                 status="", pull_rc=0, pull_out="Already up to date."):
+        self.remote, self.status = remote, status
+        self.pull_rc, self.pull_out = pull_rc, pull_out
+        self.calls = []
+
+    def __call__(self, cmd, capture_output=True, text=True, timeout=None):
+        self.calls.append(cmd)
+        args = cmd[3:]
+        if args[:2] == ["remote", "get-url"]:
+            return subprocess.CompletedProcess(cmd, 0, self.remote + "\n", "")
+        if args[:1] == ["status"]:
+            return subprocess.CompletedProcess(cmd, 0, self.status, "")
+        if args[:1] == ["pull"]:
+            return subprocess.CompletedProcess(
+                cmd, self.pull_rc, self.pull_out,
+                "" if self.pull_rc == 0 else "fatal: not possible to fast-forward")
+        raise AssertionError(f"unexpected git command: {cmd}")
+
+    @property
+    def pulled(self):
+        return any(call[3:4] == ["pull"] for call in self.calls)
+
+
+def make_clone(tmp_path, version="4.3.2"):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "flaretracer.py").write_text(
+        f'VERSION = "{version}"\n', encoding="utf-8")
+    return tmp_path
+
+
+def test_update_git_clone_fast_forward_pull(tmp_path):
+    make_clone(tmp_path)
+    git = FakeGit()
+    lines = []
+    rc = ft.run_update(tmp_path, runner=git,
+                       fetcher=lambda: release("v9.9.9"), out=lines.append)
+    text = "\n".join(lines)
+    assert rc == 0
+    assert git.pulled
+    pull_cmd = [c for c in git.calls if c[3:4] == ["pull"]][0]
+    assert pull_cmd[3:] == ["pull", "--ff-only"]
+    assert "Updated: v4.3.2 -> v4.3.2" in text
+
+
+def test_update_git_clone_untracked_files_do_not_block(tmp_path):
+    make_clone(tmp_path)
+    git = FakeGit(status="?? report.json\n")
+    rc = ft.run_update(tmp_path, runner=git,
+                       fetcher=lambda: release("v9.9.9"), out=lambda line: None)
+    assert rc == 0
+    assert git.pulled
+
+
+def test_update_git_clone_refuses_tracked_local_changes(tmp_path):
+    make_clone(tmp_path)
+    git = FakeGit(status=" M flaretracer.py\n")
+    lines = []
+    rc = ft.run_update(tmp_path, runner=git,
+                       fetcher=lambda: release("v9.9.9"), out=lines.append)
+    assert rc == 1
+    assert not git.pulled
+    assert "will not be overwritten" in "\n".join(lines)
+
+
+def test_update_git_clone_refuses_non_official_remote(tmp_path):
+    make_clone(tmp_path)
+    git = FakeGit(remote="https://github.com/someone-else/FlareTracer.git")
+    lines = []
+    rc = ft.run_update(tmp_path, runner=git,
+                       fetcher=lambda: release("v9.9.9"), out=lines.append)
+    assert rc == 1
+    assert not git.pulled
+    assert "does not point at the official FlareTracer" in "\n".join(lines)
+
+
+def test_update_git_clone_up_to_date_skips_pull(tmp_path):
+    make_clone(tmp_path)
+    git = FakeGit()
+    lines = []
+    rc = ft.run_update(tmp_path, runner=git,
+                       fetcher=lambda: release("v4.3.2"), out=lines.append)
+    assert rc == 0
+    assert not git.pulled
+    assert "Already up to date" in "\n".join(lines)
+
+
+def test_update_git_pull_failure_reports_unchanged(tmp_path):
+    make_clone(tmp_path)
+    git = FakeGit(pull_rc=1, pull_out="")
+    lines = []
+    rc = ft.run_update(tmp_path, runner=git,
+                       fetcher=lambda: release("v9.9.9"), out=lines.append)
+    assert rc == 1
+    assert "Your files were not changed" in "\n".join(lines)
+
+
+def test_parse_version():
+    assert ft._parse_version("v4.3.2") == (4, 3, 2)
+    assert ft._parse_version("4.3.2") == (4, 3, 2)
+    assert ft._parse_version("v4.3") == (4, 3)
+    assert ft._parse_version("") is None
+    assert ft._parse_version(None) is None
+    assert ft._parse_version("release-x") is None
+
+
+# ------------------------------------------------------------- regressions
+
+def test_clean_names_rejects_injection_and_foreign_names():
+    names = ["api.example.com", "evil\r\nInjected: x.example.com",
+             "a b.example.com", "other.com", "*.wild.example.com",
+             "_dmarc.example.com"]
+    assert ft.clean_names(names, "example.com") == [
+        "_dmarc.example.com", "api.example.com", "wild.example.com"]
+
+
+def test_is_cf_ip_handles_mixed_ip_versions():
+    cidrs = ["104.16.0.0/13", "2606:4700::/32"]
+    ft._cf_networks = None
     try:
-        pdf = ft.render_pdf([weird_report()])
-    except RuntimeError as exc:
-        assert "ReportLab" in str(exc)
-    else:
-        assert pdf.startswith(b"%PDF")
+        assert ft.is_cf_ip("104.16.0.1", cidrs) is True
+        assert ft.is_cf_ip("2606:4700::1", cidrs) is True
+        assert ft.is_cf_ip("8.8.8.8", cidrs) is False
+        assert ft.is_cf_ip("not-an-ip", cidrs) is False
+    finally:
+        ft._cf_networks = None
 
 
-def test_normalize_candidate_defaults():
-    cand = ft.normalize_candidate({"ip": "8.8.8.8", "score": float("nan"),
-                                   "sources": "dns", "matched_host": "bad host!"})
-    assert cand["score"] == 0.0 and cand["asn"] == "UNKNOWN"
-    assert cand["matched_host"] == "" and cand["version"] == 4
-    assert ft.normalize_candidate("junk") is None
-    assert ft.normalize_candidate({"ip": "999.1.1.1"}) is None
-
-
-# --- scope ------------------------------------------------------------------
-
-def test_scope_missing_and_empty(tmp_path):
-    with pytest.raises(ValueError, match="Scope file not found"):
-        ft.load_scope(str(tmp_path / "nope.txt"))
-    empty = tmp_path / "scope.txt"
-    empty.write_text("# only comments\n\n")
-    with pytest.raises(ValueError, match="Scope file is empty"):
-        ft.load_scope(str(empty))
-    ok = tmp_path / "ok.txt"
-    ok.write_text("example.com\n# note\nsub.example.org\n")
-    assert ft.load_scope(str(ok)) == ["example.com", "sub.example.org"]
-
-
-def test_main_empty_scope_is_clear_error(tmp_path, capsys):
-    empty = tmp_path / "scope.txt"
-    empty.write_text("")
-    with pytest.raises(SystemExit) as exc:
-        ft.main(["-t", "example.com", "--confirm-scope",
-                 "--scope-file", str(empty)])
-    assert exc.value.code == 2
-    assert "Scope file is empty" in capsys.readouterr().err
-
-
-# --- plugins ----------------------------------------------------------------
-
-def test_plugin_validation():
-    assert ft.validate_plugin_result("a.example.com", "example.com")[0] == []
-    assert ft.validate_plugin_result(42, "example.com")[3].startswith("invalid")
-    names, ips, eps, note = ft.validate_plugin_result(
-        ["ok.example.com", "bad name.example.com", "<x>.example.com",
-         "other.com", 42, "*.wild.example.com"], "example.com")
-    assert names == ["ok.example.com", "wild.example.com"]
-    names, ips, eps, note = ft.validate_plugin_result(
-        {"names": ["a.example.com"], "ips": ["8.8.8.8", "127.0.0.1", "junk"],
-         "endpoints": ["/api?token=secret", "bad endpoint"]}, "example.com")
-    assert names == ["a.example.com"] and ips == ["8.8.8.8"]
-    assert eps == ["/api"]
-    names, ips, _, _ = ft.validate_plugin_result(
-        (["b.example.com"], ["1.1.1.1"]), "example.com")
-    assert names == ["b.example.com"] and ips == ["1.1.1.1"]
-    assert ft.validate_plugin_result({"names": "a.example.com"}, "example.com")[0] == []
-
-
-def test_load_plugins_skips_bad(tmp_path):
-    (tmp_path / "good.py").write_text("def fetch(domain):\n    return ['a.' + domain]\n")
-    (tmp_path / "nofetch.py").write_text("x = 1\n")
-    (tmp_path / "broken.py").write_text("raise RuntimeError('boom')\n")
-    plugins = ft.load_plugins(str(tmp_path))
-    assert [name for name, _ in plugins] == ["good"]
-
-
-# --- Tor --------------------------------------------------------------------
-
-def test_tor_blocks_direct_sockets(monkeypatch):
-    ft._TOR_MODE = True
-    def boom(*a, **kw):
-        raise AssertionError("direct socket used in Tor mode")
-    monkeypatch.setattr(ft.socket, "create_connection", boom)
-    assert ft.https_get_sni("93.184.216.34", "example.com") is None
-    assert ft._get_cert_der("93.184.216.34", "example.com") is None
-    assert ft._tcp_open("93.184.216.34", 443) is False
-    assert ft.scan_neighbors("example.com", ["93.184.216.34"], {}, "", {},
-                             None, {}, set(), False) == []
-    result = ft.active_verify_ip("93.184.216.34", "example.com", "", {},
-                                 None, {}, True, None, {}, set(), False)
-    assert result["classification"] == "TOR_DISABLED"
-    with pytest.raises(RuntimeError, match="Local DNS"):
-        ft._resolver()
-
-
-def test_tor_dns_via_doh(monkeypatch):
-    ft._TOR_MODE = True
-    class Resp:
-        status_code = 200
-        def json(self):
-            return {"Answer": [{"type": 1, "data": "93.184.216.34"},
-                               {"type": 28, "data": "2606:2800:21f:cb07:6820:80da:af6b:8b2c"}]}
-    monkeypatch.setattr(ft, "http_get", lambda *a, **kw: Resp())
-    records = ft.resolve_records("example.com")
-    assert {r["ip"] for r in records} == {
-        "93.184.216.34", "2606:2800:21f:cb07:6820:80da:af6b:8b2c"}
-
-
-def test_main_tor_active_refused(capsys):
-    with pytest.raises(SystemExit) as exc:
-        ft.main(["-t", "example.com", "--confirm-scope", "--tor", "--active"])
-    assert exc.value.code == 2
-    assert "cannot be combined" in capsys.readouterr().err
-
-
-def test_configure_tor_uses_socks5h(monkeypatch):
-    monkeypatch.setattr(ft.socket, "create_connection",
-                        lambda *a, **kw: type("S", (), {"close": lambda self: None})())
-    monkeypatch.setattr(ft, "_build_session", lambda proxies=None: object())
-    assert ft.configure_tor() is True
-    assert ft._PROXIES["https"].startswith("socks5h://")
-
-
-# --- secret leakage -----------------------------------------------------------
-
-def test_redaction():
-    ft._register_secret("supersecretvalue123")
-    out = ft._redact("key=supersecretvalue123 Authorization: Bearer abc123 "
-                     "https://hooks.slack.com/services/T000/B000/XXXX")
-    assert "supersecretvalue123" not in out
-    assert "abc123" not in out
-    assert "hooks.slack.com" not in out
-    safe = ft._safe_url("https://api.shodan.io/x", {"key": "supersecretvalue123",
-                                                    "query": "example.com"})
-    assert "supersecretvalue123" not in safe
-
-
-def test_webhook_never_prints_url(monkeypatch, capsys):
-    ft._QUIET = False
-    url = "https://hooks.slack.com/services/T000/B000/SECRETTOKEN"
-    class Resp:
-        status_code = 200
-    monkeypatch.setattr(ft, "http_post", lambda *a, **kw: Resp())
-    ft.send_webhook(url, [weird_report()])
-    captured = capsys.readouterr()
-    assert "SECRETTOKEN" not in captured.out + captured.err
-    assert "Webhook sent" in captured.out
-
-
-def test_signing_never_prints_private_key(monkeypatch, capsys):
-    pytest.importorskip("cryptography")
-    ft._QUIET = False
-    monkeypatch.delenv("FLARETRACER_SIGN_KEY", raising=False)
-    sig = ft.sign_data(b"report")
-    assert sig
-    captured = capsys.readouterr()
-    assert "Generated signing key" not in captured.out
-    assert "one-off signing key" in captured.out
-    with pytest.raises(RuntimeError, match="not valid hex"):
-        ft.sign_data(b"report", key_hex="zz-secret-value")
-
-
-# --- CF range cache -----------------------------------------------------------
-
-def test_cf_cache_ttl_corrupt_and_refresh(tmp_path, monkeypatch):
-    cache = tmp_path / "cf-ranges.txt"
-    monkeypatch.setattr(ft, "CF_RANGES_CACHE", cache)
-    monkeypatch.setattr(ft, "CACHE_DIR", tmp_path)
-    cache.write_text("104.16.0.0/13\ngarbage-line\n999.0.0.0/8\n")
-    calls = []
-    monkeypatch.setattr(ft, "_download_cf_ranges",
-                        lambda: calls.append(1) or ["103.21.244.0/22"])
-    # Fresh cache: corrupt lines dropped, no download.
-    assert ft.load_cf_ranges() == ["104.16.0.0/13"]
-    assert calls == []
-    # Stale cache: refresh attempted.
-    old = time.time() - ft.CF_CACHE_TTL_SECONDS - 10
-    os.utime(cache, (old, old))
-    assert ft.load_cf_ranges() == ["103.21.244.0/22"]
-    assert calls == [1]
-    # Force refresh even when fresh.
-    assert ft.load_cf_ranges(force_update=True) == ["103.21.244.0/22"]
-    assert calls == [1, 1]
-    # All-corrupt cache + failed download -> built-in fallback.
-    cache.write_text("garbage\nmore garbage\n")
-    monkeypatch.setattr(ft, "_download_cf_ranges", lambda: [])
-    assert ft.load_cf_ranges(force_update=True) == list(ft.CF_RANGES_FALLBACK)
-
-
-def test_is_cf_ip_uses_given_cidrs():
-    assert ft.is_cf_ip("104.16.0.1", ["104.16.0.0/13"])
-    assert not ft.is_cf_ip("104.16.0.1", ["103.21.244.0/22"])
-    assert ft.is_cf_ip("104.16.0.1", ["104.16.0.0/13"])
-
-
-# --- caps / wildcard ----------------------------------------------------------
-
-def test_caps():
-    names = [f"h{i}.example.com" for i in range(3000)]
-    assert len(ft.clean_names(names, "example.com")) == ft.MAX_PROVIDER_NAMES
-    ips = [f"8.8.{i // 256}.{i % 256}" for i in range(3000)]
-    assert len(ft.clean_ips(ips)) == ft.MAX_PROVIDER_IPS
-    with pytest.raises(SystemExit):
-        ft.main(["-t", "example.com", "--confirm-scope", "--workers", "0"])
-    with pytest.raises(SystemExit):
-        ft.main(["-t", "example.com", "--confirm-scope", "--workers", "999"])
-    with pytest.raises(SystemExit):
-        ft.main(["-t", "example.com", "--confirm-scope", "--batch-concurrency", "99"])
-
-
-def test_wildcard_filtering():
-    records = [
-        {"host": "www.example.com", "ip": "93.184.216.34", "type": "A"},
-        {"host": "random.example.com", "ip": "93.184.216.34", "type": "A"},
-        {"host": "real.example.com", "ip": "8.8.8.8", "type": "A"},
-    ]
-    kept, filtered = ft.filter_wildcard_records(
-        records, {"93.184.216.34"}, protected_names={"www.example.com"})
-    assert filtered == ["random.example.com"]
-    assert {r["host"] for r in kept} == {"www.example.com", "real.example.com"}
-
-
-# --- machine-readable stdout / no-color ---------------------------------------
-
-def _mock_scan(monkeypatch):
-    monkeypatch.setattr(ft, "load_cf_ranges", lambda force_update=False: ["104.16.0.0/13"])
-    monkeypatch.setattr(ft, "scan_domain",
-                        lambda *a, **kw: weird_report())
-    if ft.requests is None:
-        monkeypatch.setattr(ft, "requests", object())
-    if ft.dns is None:
-        monkeypatch.setattr(ft, "dns", object())
-
-
-@pytest.mark.parametrize("fmt,check", [
-    ("json", lambda out: json.loads(out)["tool"] == "FlareTracer"),
-    ("sarif", lambda out: json.loads(out)["version"] == "2.1.0"),
-    ("csv", lambda out: out.startswith("target,ip,")),
-    ("md", lambda out: out.startswith("# FlareTracer v5.0.2")),
-    ("nuclei", lambda out: out.startswith("id: flaretracer-")),
-])
-def test_machine_stdout_not_polluted(monkeypatch, capsys, fmt, check):
-    _mock_scan(monkeypatch)
-    rc = ft.main(["-t", "example.com", "--confirm-scope", "--output", fmt])
-    captured = capsys.readouterr()
-    assert check(captured.out), captured.out[:200]
-    assert "LEGAL" not in captured.out  # banner/diagnostics went to stderr
-    assert "LEGAL" in captured.err
-    assert rc == 0
-
-
-def test_pdf_stdout_is_binary(monkeypatch, capsysbinary):
-    pytest.importorskip("reportlab")
-    _mock_scan(monkeypatch)
-    rc = ft.main(["-t", "example.com", "--confirm-scope", "--output", "pdf"])
-    captured = capsysbinary.readouterr()
-    assert captured.out.startswith(b"%PDF")
-    assert b"LEGAL" not in captured.out
-    assert rc == 0
-
-
-def test_no_color_plain(monkeypatch, capsys):
-    _mock_scan(monkeypatch)
-    rc = ft.main(["-t", "example.com", "--confirm-scope", "--no-color",
-                  "--output", "json"])
-    captured = capsys.readouterr()
-    assert "\x1b[" not in captured.err
-    assert json.loads(captured.out)
-    assert rc == 0
+def test_csv_formula_injection_guard():
+    assert ft._csv_safe("=2+2") == "'=2+2"
+    assert ft._csv_safe("@SUM(A1)") == "'@SUM(A1)"
+    assert ft._csv_safe("AS13335 Cloudflare") == "AS13335 Cloudflare"
+    assert ft._csv_safe(65.0) == 65.0
 
 
 def test_requirements_match_imports():
-    req = (STAGE / "requirements.txt").read_text()
-    for pkg in ("requests", "urllib3", "dnspython", "rich", "PySocks"):
-        assert pkg in req
-    assert "# reportlab" in req and "# cryptography" in req
+    requirements = (STAGE_DIR / "requirements.txt").read_text(encoding="utf-8")
+    for package in ("requests", "urllib3", "dnspython", "rich", "PySocks"):
+        assert package in requirements
+    # Present in the source requirements but never imported by the code.
+    assert "reportlab" not in requirements
+    assert "cryptography" not in requirements
 
 
-def test_direct_dns_failure_falls_back_to_doh(monkeypatch):
-    ft._TOR_MODE = False
-
-    class BrokenResolver:
-        def resolve(self, *args, **kwargs):
-            raise OSError("direct DNS blocked")
-
-    monkeypatch.setattr(ft, "_resolver", lambda: BrokenResolver())
-    monkeypatch.setattr(
-        ft, "_doh_answers",
-        lambda hostname, qtype: ["93.184.216.34"] if qtype == "A" else [])
-    assert ft.resolve_records("example.com") == [
-        {"host": "example.com", "ip": "93.184.216.34", "type": "A"}]
+def test_machine_readable_stdout_is_not_polluted(monkeypatch, capsys):
+    report = ft.ScanReport(
+        target="example.com", generated_at="2026-12-15T00:00:00+00:00",
+        target_ips=["192.0.2.1"], behind_cdn=False, cdn_type="",
+        waf_notes="", favicon={}, source_status={}, resolved_subdomains=[],
+        candidates=[], potential_origins=[{"ip": "192.0.2.1"}],
+        verified_origins=[], new_origins_alert=[],
+    )
+    monkeypatch.setattr(ft, "_MISSING_DEPS", [])
+    monkeypatch.setattr(ft, "load_cf_ranges", lambda force_update=False: ["104.16.0.0/13"])
+    monkeypatch.setattr(ft, "scan_domain", lambda target, cidrs, args: report)
+    rc = ft.main(["-t", "example.com", "--confirm-scope", "--output", "json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    data = json.loads(captured.out)
+    assert data["reports"][0]["tool"] == "FlareTracer"
+    assert "LEGAL" not in captured.out
+    assert "LEGAL" not in captured.err

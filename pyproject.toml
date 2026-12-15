@@ -28,8 +28,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-pdf = ["reportlab>=4.0"]
-sign = ["cryptography>=41.0.0"]
 dev = ["pytest>=8.0", "build>=1.2"]
 
 [project.scripts]
