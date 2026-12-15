@@ -1,10 +1,13 @@
-# FlareTracer v4.3.2 runtime dependencies (matches the imports in
-# flaretracer.py). --help, --version, --update and --self-test work
-# without any of these installed.
+# FlareTracer v5.0.2
+# --help, --version, --update and --self-test need NO third-party packages.
+# The packages below are required for scanning.
 requests>=2.31.0
 urllib3>=2.0.0
 dnspython>=2.4.0
 rich>=13.7.0
-# Only needed for --tor (imported lazily); listed so Tor routing works
-# out of the box after a normal install.
+# Required only for --tor (SOCKS5 proxy support):
 PySocks>=1.7.1
+
+# Optional (only for the named feature; the tool runs without them):
+# reportlab>=4.0        # --output pdf
+# cryptography>=41.0.0  # --sign (ed25519 report signing)
