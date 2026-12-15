@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FlareTracer v5.1.0 - Cloudflare Origin Discovery Suite.
+FlareTracer v5.1.1 - Cloudflare Origin Discovery Suite.
 Combines FlareTracer + CloudKill + Unwaf + WafW00f.
 Author: huzaifa818 | License: MIT
 Repository: https://github.com/huzaifa818/FlareTracer
@@ -89,7 +89,7 @@ except ImportError:  # pragma: no cover - plain fallback without rich
 if urllib3 is not None:
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "5.1.0"
+VERSION = "5.1.1"
 GITHUB_REPO = "huzaifa818/FlareTracer"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 CF_ASN = "AS13335"
@@ -172,7 +172,7 @@ BANNER = r"""
  | |    | | (_| | | |  __/   | | | | (_| | (_|  __/ |
  |_|    |_|\__,_|_|  \___|   |_|_|  \__,_|\___\___|_|
 
-        v5.1.0  |  Passive-First Origin Discovery  |  by huzaifa818
+        v5.1.1  |  Passive-First Origin Discovery  |  by huzaifa818
 """
 
 try:
@@ -757,7 +757,7 @@ def fingerprint_asn_cdn(asn: str) -> str:
     if "396982" in a or "google" in a:
         return "Google Cloud"
     if "47583" in a or "hostinger" in a:
-        return "Hostinger CDN (hcdn)"
+        return "Hostinger (provider)"  # provider != CDN edge; hcdn needs header evidence
     return ""
 
 
@@ -1638,7 +1638,10 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
     res: Dict[str, Any] = {
         "ip": ip, "reachable": False, "cdn_edge": False, "cdn_name": "",
         "html_sim": 0.0, "ssl_sim": 0.0, "header_sim": 0.0, "favicon_match": False,
-        "score": 0.0, "classification": "unreachable", "open_ports": [],
+        "score": 0.0, "classification": "UNREACHABLE", "open_ports": [],
+        "verification_status": "UNREACHABLE",
+        "rejection_reason": "No HTTP/HTTPS response from candidate",
+        "diagnostics": [],
         "curl_cmd": _format_curl_cmd(domain, ip), "matched_host": "",
     }
     hosts_to_try: List[str] = [domain]
@@ -1647,6 +1650,8 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
             if h and h not in hosts_to_try:
                 hosts_to_try.append(h)
     best_result: Optional[Dict[str, Any]] = None
+    diagnostics: List[Dict[str, Any]] = []
+    ip_version = ipaddress.ip_address(ip).version
     for try_host in hosts_to_try:
         status_code = 0
         resp_headers: Dict[str, str] = {}
@@ -1674,6 +1679,11 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
                     break
                 except Exception:
                     continue
+        diagnostics.append({"host": try_host, "ip_version": ip_version,
+            "https_sni": bool(sni_res), "reachable": reachable,
+            "scheme": scheme_used if reachable else "",
+            "status_code": status_code,
+            "note": ("IPv6: check local IPv6 route/SNI support" if ip_version == 6 and not reachable else "")})
         if not reachable:
             continue
         body_lower = body_text.lower()
@@ -1681,7 +1691,7 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
             res.update({
                 "reachable": True, "cdn_edge": True,
                 "cdn_name": "Cloudflare (Direct IP Block / 1003)",
-                "classification": "CDN_EDGE (Cloudflare 1003)",
+                "classification": "CDN_EDGE (Cloudflare 1003)", "verification_status": "CDN_FILTERED", "rejection_reason": "Cloudflare direct-IP block (1003) header/body evidence", "diagnostics": diagnostics,
                 "score": 0.0, "curl_cmd": _format_curl_cmd(try_host, ip),
                 "matched_host": try_host,
             })
@@ -1690,7 +1700,7 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
         if is_cdn:
             res.update({
                 "reachable": True, "cdn_edge": True, "cdn_name": cdn_name,
-                "classification": f"CDN_EDGE ({cdn_name})",
+                "classification": f"CDN_EDGE ({cdn_name})", "verification_status": "CDN_FILTERED", "rejection_reason": f"CDN header evidence: {cdn_name}", "diagnostics": diagnostics,
                 "score": 0.0, "curl_cmd": _format_curl_cmd(try_host, ip),
                 "matched_host": try_host,
             })
@@ -1759,11 +1769,20 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
             classification = "POTENTIAL_ORIGIN"
         else:
             classification = "UNLIKELY_ORIGIN"
+        tls_failed = scheme_used != "https" or der is None
+        if classification in ("CONFIRMED_ORIGIN", "DIRECT_TARGET_ORIGIN", "POTENTIAL_ORIGIN"):
+            vstatus, reason = classification, ""
+        elif tls_failed:
+            vstatus, reason = "TLS_FAILED", "HTTPS/TLS verification failed or no certificate; HTTP evidence only"
+        else:
+            vstatus, reason = "LOW_CONFIDENCE", f"Score {score}% below potential threshold"
         cand = {
             "ip": ip, "reachable": True, "cdn_edge": False, "cdn_name": "",
             "html_sim": html_sim, "ssl_sim": ssl_sim, "header_sim": header_sim,
             "favicon_match": favicon_match, "score": score,
             "classification": classification, "open_ports": [],
+            "verification_status": vstatus, "rejection_reason": reason,
+            "diagnostics": diagnostics,
             "curl_cmd": _format_curl_cmd(try_host, ip), "matched_host": try_host,
         }
         if best_result is None or cand["score"] > best_result["score"]:
@@ -1771,6 +1790,9 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
         if score >= profile.get("confirm", 0):
             break
     if best_result is None:
+        res["diagnostics"] = diagnostics
+        if ip_version == 6:
+            res["rejection_reason"] += " (IPv6: verify local IPv6 connectivity)"
         return res
     if check_ports:
         ports = [80, 443, 8080, 8443, 8000, 8880, 2052, 2082, 2086, 2095, 22, 21, 3306]
@@ -2084,15 +2106,18 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
         if args.asn:
             asn = asn_lookup(ip)
         asn_cdn = fingerprint_asn_cdn(asn) if asn != "skipped" else ""
-        # BUG FIX: Treat all major CDN ASNs as CDN, not just Cloudflare
-        cdn_asns = ("AWS / CloudFront", "Akamai", "Fastly", "Imperva",
-                    "Microsoft / Azure", "Google Cloud", "Cloudflare")
-        hostinger_cdn = asn_cdn.startswith("Hostinger") and "hostinger" in (cdn_type or "").lower()
-        is_cdn = cf_range or hostinger_cdn or any(c in asn_cdn for c in cdn_asns)
-        cdn_name = "Cloudflare" if cf_range else asn_cdn
+        # Provider ASN alone is NOT CDN evidence: Hostinger/AWS/Google
+        # etc. also host origins. Filter pre-verification only on strong
+        # evidence: published Cloudflare ranges, or target IP behind a
+        # detected CDN. Other candidates go to active verification,
+        # where CDN header evidence can still classify them CDN_EDGE.
+        is_cdn = cf_range
+        cdn_name = "Cloudflare" if cf_range else ""
+        cdn_evidence = "cloudflare_range" if cf_range else ""
         if ip in target_ips and cdn_detected:
             is_cdn = True
-            cdn_name = cdn_type or cdn_name or "CDN"
+            cdn_name = cdn_type or "CDN"
+            cdn_evidence = "target_behind_cdn"
         shodan_info: Dict[str, Any] = {}
         if args.shodan_internetdb and ipaddress.ip_address(ip).version == 4:
             shodan_info = src_shodan_internetdb(ip)
@@ -2103,6 +2128,11 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             "is_cf": "cloudflare" in cdn_name.lower() or cf_range,
             "is_cdn": is_cdn,
             "cdn_name": cdn_name,
+            "provider": asn_cdn,
+            "cdn_evidence": cdn_evidence,
+            "verification_status": "CDN_FILTERED" if is_cdn else "DISCOVERED",
+            "rejection_reason": (f"Filtered before verification: {cdn_evidence} ({cdn_name})" if is_cdn else ""),
+            "diagnostics": [],
             "score": 0.0,
             "sources": sorted(source_ips.get(ip, set())),
             "dns_hosts": sorted({r["host"] for r in dns_records if r["ip"] == ip}),
@@ -2188,6 +2218,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                 potential_origins.append(c)
             else:
                 c["classification"] = f"CDN_EDGE ({c['cdn_name'] or 'CDN'})"
+                c["verification_status"] = "CDN_FILTERED"
                 c["score"] = 0.0
 
     all_ips_list = sorted(all_ips)
@@ -2297,6 +2328,11 @@ def normalize_candidate(raw: Any) -> Optional[Dict[str, Any]]:
         "open_ports": ports,
         "shodan_ports": shodan_ports,
         "shodan_hostnames": _as_str_list(raw.get("shodan_hostnames")),
+        "provider": str(raw.get("provider") or ""),
+        "cdn_evidence": str(raw.get("cdn_evidence") or ""),
+        "verification_status": str(raw.get("verification_status") or ""),
+        "rejection_reason": str(raw.get("rejection_reason") or ""),
+        "diagnostics": [d for d in (raw.get("diagnostics") or []) if isinstance(d, dict)][:10] if isinstance(raw.get("diagnostics"), list) else [],
     }
 
 
@@ -2667,6 +2703,11 @@ def render_cli(reports: List[ScanReport]) -> None:
             f"[bold]Candidate IPs:[/bold]      {len(r.candidates)}",
             f"[bold]Potential Origins:[/bold]  [green]{len(r.potential_origins)}[/green]",
             f"[bold]Confirmed Origins:[/bold]  [bold green]{len(r.verified_origins)}[/bold green]",
+            f"[bold]Discovery:[/bold]          {len(r.candidates)} candidate(s) from passive/DNS evidence",
+            f"[bold]Verification:[/bold]       " + ", ".join(
+                f"{k}={sum(1 for c in r.candidates if c.get('verification_status') == k)}"
+                for k in ("CDN_FILTERED", "UNREACHABLE", "TLS_FAILED", "LOW_CONFIDENCE", "POTENTIAL_ORIGIN", "CONFIRMED_ORIGIN", "DISCOVERED")
+                if any(c.get('verification_status') == k for c in r.candidates)) or "not run",
         ])
         console.print(Panel(summary, title="[bold blue]Scan Summary[/bold blue]"))
 
@@ -3014,7 +3055,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_self_test() -> int:
-    assert VERSION == "5.1.0"
+    assert VERSION == "5.1.1"
     assert strip_wildcard("*.example.com") == "example.com"
     assert is_subdomain_of("api.example.com", "example.com")
     assert not is_subdomain_of("notexample.com", "example.com")
@@ -3034,7 +3075,8 @@ def run_self_test() -> int:
     assert normalize_candidate({"ip": "8.8.8.8", "score": "x"})["score"] == 0.0
     assert normalize_candidate({"ip": "not-an-ip"}) is None
     assert "hunter2secret" not in _redact("Authorization: Bearer hunter2secret")
-    assert _parse_version("v5.1.0") > _parse_version("5.0.2")
+    assert _parse_version("v5.1.1") > _parse_version("5.1.0")
+    assert fingerprint_asn_cdn("47583 HOSTINGER") == "Hostinger (provider)"
     console.print(f"[bold green]✓ Self-test passed (v{VERSION}).[/bold green]")
     return 0
 
