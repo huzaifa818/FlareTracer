@@ -657,7 +657,7 @@ def https_get_sni(ip: str, domain: str, path: str = "/",
         return None
 
 
-def fingerprint_cdn_from_headers(headers: Dict[str, str]) -> Tuple[bool, str]:
+def fingerprint_cdn_from_headers(headers: Dict[str, str], candidate: bool = False) -> Tuple[bool, str]:
     h = {str(k).lower(): str(v).lower() for k, v in (headers or {}).items()}
     srv = h.get("server", "")
     via = h.get("via", "")
@@ -669,6 +669,12 @@ def fingerprint_cdn_from_headers(headers: Dict[str, str]) -> Tuple[bool, str]:
     paas_hdr = fingerprint_paas_from_headers(h)
     if paas_hdr and "cf-ray" not in h and "cloudflare" not in srv:
         return False, f"{paas_hdr} (PaaS)"
+    if paas_hdr and candidate:
+        # Direct candidate response carrying BOTH PaaS origin markers and
+        # Cloudflare front-door headers: the PaaS app is the origin behind
+        # Cloudflare (PAAS_EDGE), not a Cloudflare edge. ASN/range checks
+        # already filtered true AS13335 edges before verification.
+        return False, f"{paas_hdr} (PaaS behind Cloudflare)"
     if "lovable" in hdr_blob:
         return True, "Cloudflare Serverless (Lovable)"
     if "x-deployment-id" in h and ("cf-ray" in h or "cloudflare" in srv):
@@ -744,7 +750,9 @@ def _dedupe_label(*parts: str) -> str:
     return " | ".join(seen)
 
 _SOURCE_WEIGHTS={"target_dns":1.8,"dns":1.6,"SPF_MX":1.3,"ViewDNS":1.1,"crt.sh":0.9,"CertSpotter":0.9,"URLScan":0.8,"WaybackCDX":0.6,"JSRecon":0.7,"AlienVault":0.6,"AnubisDB":0.5,"RapidDNS":0.5,"HackerTarget":0.5,"SubdomainCenter":0.5,"Censys":1.1,"Shodan":0.9,"SecurityTrails":1.1,"DNSDumpster":0.8}
-# DOES: Differential Origin Echo Scoring. Calibrated log-odds model:
+# DOES: Differential Origin Echo Scoring. Hand-weighted log-odds model
+# (weights are expert-set, NOT fitted/calibrated on a ground-truth set;
+# does_probability is a model score, not an empirical probability):
 # prior log-odds -2.2 (most candidates are not the origin); each echo adds
 # its log likelihood-ratio; echoes in the same cluster (network /
 # application / temporal) are correlated, so repeats are discounted
@@ -786,10 +794,15 @@ def passive_score(sources) -> float:
     return min(75.0, does_score([], sources)["score"])
 
 _PAAS_ASNS={"397273":"Render","14340":"Heroku","40509":"Fly.io"}
+def _asn_number(asn: str) -> str:
+    m=re.search(r"(?:^|\bAS)(\d{1,10})\b",(asn or ""),re.I)
+    return m.group(1) if m else ""
 def fingerprint_asn_paas(asn: str) -> str:
-    a=(asn or "").lower()
-    for num,name in _PAAS_ASNS.items():
-        if re.search(r"(?<!\d)"+num+r"(?!\d)",a): return name
+    a=(asn or "").lower(); num=_asn_number(asn)
+    if num:
+        # ASN number is authoritative: AS13335 mentioning Render is still
+        # Cloudflare; AS397273 mentioning Cloudflare is still Render.
+        return _PAAS_ASNS.get(num,"")
     if "render" in a: return "Render"
     if "heroku" in a: return "Heroku"
     if "fly.io" in a or "flyio" in a: return "Fly.io"
@@ -806,28 +819,31 @@ def fingerprint_paas_from_headers(headers) -> str:
     return ""
 
 def fingerprint_asn_cdn(asn: str) -> str:
-    a = asn.lower()
+    a = (asn or "").lower(); num = _asn_number(asn)
+    _by_num = {"13335": "Cloudflare", "16509": "AWS / CloudFront",
+               "20940": "Akamai", "54113": "Fastly", "19551": "Imperva",
+               "8075": "Microsoft / Azure", "396982": "Google Cloud",
+               "47583": "Hostinger (provider)"}
+    if num:
+        if num in _PAAS_ASNS:
+            return f"{_PAAS_ASNS[num]} (PaaS)"  # PaaS can BE the origin
+        if num == "13335" and "lovable" in a:
+            return "Cloudflare Serverless (Lovable)"
+        return _by_num.get(num, "")
     if "lovable" in a:
         return "Cloudflare Serverless (Lovable)"
-    if re.search(r"(?<!\d)13335(?!\d)", a) or "cloudflare" in a:
+    if "cloudflare" in a:
         return "Cloudflare"
-    if "16509" in a or "amazon" in a:
-        return "AWS / CloudFront"
-    if "20940" in a or "akamai" in a:
-        return "Akamai"
-    if "54113" in a or "fastly" in a:
-        return "Fastly"
-    if "19551" in a or "incapsula" in a or "imperva" in a:
-        return "Imperva"
-    if "8075" in a or "microsoft" in a:
-        return "Microsoft / Azure"
-    if "396982" in a or "google" in a:
-        return "Google Cloud"
-    paas=fingerprint_asn_paas(asn)
+    paas = fingerprint_asn_paas(asn)
     if paas:
-        return f"{paas} (PaaS)"  # PaaS can BE the origin; never CDN-filter by ASN
-    if "47583" in a or "hostinger" in a:
-        return "Hostinger (provider)"  # provider != CDN edge; hcdn needs header evidence
+        return f"{paas} (PaaS)"
+    for word, name in (("amazon", "AWS / CloudFront"), ("akamai", "Akamai"),
+                       ("fastly", "Fastly"), ("incapsula", "Imperva"),
+                       ("imperva", "Imperva"), ("microsoft", "Microsoft / Azure"),
+                       ("google", "Google Cloud"),
+                       ("hostinger", "Hostinger (provider)")):
+        if word in a:
+            return name
     return ""
 
 
@@ -1766,7 +1782,7 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
                 "matched_host": try_host,
             })
             return res
-        is_cdn, cdn_name = fingerprint_cdn_from_headers(resp_headers)
+        is_cdn, cdn_name = fingerprint_cdn_from_headers(resp_headers, candidate=True)
         if is_cdn:
             res.update({
                 "reachable": True, "cdn_edge": True, "cdn_name": cdn_name,
@@ -1868,6 +1884,8 @@ def active_verify_ip(ip: str, domain: str, baseline_html: str,
             "verification_status": vstatus, "rejection_reason": reason,
             "diagnostics": diagnostics,
             "curl_cmd": _format_curl_cmd(try_host, ip), "matched_host": try_host,
+            "paas_provider": fingerprint_paas_from_headers(resp_headers),
+            "edge_type": ("PAAS_EDGE" if fingerprint_paas_from_headers(resp_headers) else ""),
         }
         if best_result is None or cand["score"] > best_result["score"]:
             best_result = cand
@@ -2206,7 +2224,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
             cdn_evidence = cdn_evidence or "cloudflare_asn"
         paas_provider = fingerprint_asn_paas(asn) if asn != "skipped" else ""
         edge_type = ""
-        if paas_provider and not cf_range and not asn_cdn.startswith("Cloudflare"):
+        if paas_provider and not cf_range:
             # Classification by ASN/prefix ownership, not baseline headers:
             # a PaaS target IP behind Cloudflare is the origin platform
             # (PAAS_EDGE), not a Cloudflare edge. Retain as candidate.
@@ -2280,7 +2298,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
                 c["score"] = 0.0
                 if not cls.startswith("CDN"):
                     c["classification"] = f"CDN_EDGE ({c['cdn_name'] or 'Unknown CDN'})"
-            if c.get("edge_type") in ("PAAS_EDGE","PAAS_ORIGIN") and cls != "CONFIRMED_ORIGIN":
+            if c.get("edge_type") in ("PAAS_EDGE","PAAS_ORIGIN","PAAS_CANDIDATE") and cls != "CONFIRMED_ORIGIN":
                 c["classification"]=c["edge_type"]
                 c["verification_status"]=c["edge_type"]
                 c["score"]=max(float(c.get("score") or 0.0), passive_score(c.get("sources")))
@@ -2331,7 +2349,7 @@ def scan_domain(target: str, cidrs: List[str], args: argparse.Namespace,
     else:
         for c in candidates:
             if not c["is_cdn"]:
-                if c.get("edge_type") in ("PAAS_EDGE","PAAS_ORIGIN"):
+                if c.get("edge_type") in ("PAAS_EDGE","PAAS_ORIGIN","PAAS_CANDIDATE"):
                     c["classification"] = c["edge_type"]
                     c["verification_status"] = c["edge_type"]
                     c["score"] = 100.0 if c["edge_type"]=="PAAS_ORIGIN" else passive_score(c.get("sources"))

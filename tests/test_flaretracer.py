@@ -638,3 +638,25 @@ def test_does_calibrated_scoring():
     indep = ft.does_score(["tls_san_exact","html_echo","timing_echo"], [])
     assert indep["probability"] > corr["probability"]
     assert ft.passive_score(["dns"]) > ft.passive_score(["AnubisDB"])
+
+def test_paas_cloudflare_cooccur_and_asn_override():
+    # Candidate response with BOTH PaaS + Cloudflare headers: PAAS_EDGE
+    # origin retained, not CDN_EDGE. Baseline front door stays Cloudflare.
+    is_cdn, name = ft.fingerprint_cdn_from_headers(
+        {"rndr-id": "x", "server": "cloudflare", "cf-ray": "y"}, candidate=True)
+    assert not is_cdn and "Render" in name and "PaaS" in name
+    is_cdn, name = ft.fingerprint_cdn_from_headers(
+        {"rndr-id": "x", "server": "cloudflare", "cf-ray": "y"})
+    assert is_cdn and name == "Cloudflare"
+    # ASN number authoritative over org-name words both ways.
+    assert ft.fingerprint_asn_cdn("AS397273 Render via Cloudflare") == "Render (PaaS)"
+    assert ft.fingerprint_asn_paas("AS397273 Cloudflare") == "Render"
+    assert ft.fingerprint_asn_cdn("AS13335 Render") == "Cloudflare"
+    assert ft.fingerprint_asn_paas("AS13335 Render") == ""
+    assert ft.fingerprint_asn_cdn("AS47583 Hostinger Cloudflare") == "Hostinger (provider)"
+    # Field names survive normalization.
+    c = ft.normalize_candidate({"ip": "8.8.8.8", "paas_provider": "Render",
+        "edge_type": "PAAS_EDGE", "does_probability": 0.5,
+        "does_verdict": "CANDIDATE", "does_reasons": ["x"]})
+    assert c["paas_provider"] == "Render" and c["edge_type"] == "PAAS_EDGE"
+    assert c["does_probability"] == 0.5 and c["does_verdict"] == "CANDIDATE"
